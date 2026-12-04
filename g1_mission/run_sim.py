@@ -17,19 +17,21 @@ warnings.filterwarnings("ignore")
 from . import config as C  # noqa: E402
 from .arm_ik import ArmKinematics  # noqa: E402
 from .mission import Mission  # noqa: E402
-from .sim_robot import SimRobot  # noqa: E402
+from .perception import zone_wall_dist  # noqa: E402
+from .sim_robot import WALL_NAMES, SimRobot  # noqa: E402
 
-# Расстановки стола (в системе старта; робот в центре зоны 4x4, стенки на ±2 м):
-# организаторы позицию заранее не объявляют
+# Расстановки (система старта: робот в 0.5 м перед проёмом на его оси, смотрит по +x
+# вглубь зоны 3x4; стенки x=-0.5..2.5, y=-3.5..+0.5; человек в проёме в (-0.55, 0)).
+# Стол 70x70x78, коробка в любом месте столешницы.
+_T = dict(table_size=C.TABLE_SIZE, table_h=C.TABLE_H, person_pos=(-0.55, 0.0), person_yaw=0.0)
 SCENARIOS = [
-    dict(table_pos=(1.3, 0.4), table_yaw=0.3, box_offset=(0.0, -0.12), box_yaw=0.15),
-    dict(table_pos=(0.9, -1.2), table_yaw=1.2, box_offset=(0.25, 0.14), box_yaw=-0.3),
-    dict(table_pos=(1.3, 0.0), table_yaw=0.0, box_offset=(-0.2, -0.13), box_yaw=0.0, table_h=0.72),
-    dict(table_pos=(-1.2, 1.0), table_yaw=-0.5, box_offset=(0.1, -0.12), box_yaw=0.6, table_h=0.80,
-         person_pos=(0.3, -1.1)),
-    dict(table_pos=(-0.8, -1.3), table_yaw=math.pi / 2, box_offset=(0.0, 0.12), box_yaw=0.1,
-         table_size=(1.2, 0.7), person_pos=(1.0, 0.6)),
+    dict(_T, table_pos=(1.1, -1.5), table_yaw=0.0, box_offset=(-0.15, 0.10), box_yaw=0.2),
+    dict(_T, table_pos=(1.9, -0.4), table_yaw=0.4, box_offset=(0.0, 0.0), box_yaw=-0.3),
+    dict(_T, table_pos=(0.7, -2.9), table_yaw=0.0, box_offset=(0.20, -0.20), box_yaw=0.0),
+    dict(_T, table_pos=(2.0, -3.0), table_yaw=0.8, box_offset=(-0.2, 0.15), box_yaw=0.5),
+    dict(_T, table_pos=(0.5, -1.3), table_yaw=-0.3, box_offset=(0.1, -0.15), box_yaw=0.1),
 ]
+PERSON_REACH = 0.55   # м, коробка ближе к человеку — он её берёт
 
 
 C_HIT_N = 0.0   # порог силы контакта со столом, Н (0 — любое касание)
@@ -49,83 +51,43 @@ def _hit_summary(hits, t0):
 
 
 def _wall_dist(p, shift=(0.0, 0.0, 0.0)):
-    """Расстояние от точки (мир) до стенок зоны 4x4 (центр/поворот — shift)."""
-    c, s = math.cos(shift[2]), math.sin(shift[2])
+    """Расстояние от точки (мир) до стенок арены (с проёмом); shift — смещение/поворот зоны."""
+    c, s_ = math.cos(shift[2]), math.sin(shift[2])
     dx, dy = p[0] - shift[0], p[1] - shift[1]
-    u, v = c * dx + s * dy, -s * dx + c * dy
-    return min(u + 2.0, 2.0 - u, v + 2.0, 2.0 - v)
+    z = (c * dx + s_ * dy, -s_ * dx + c * dy)
+    return float(zone_wall_dist(np.array(z)))
 
 
-def random_scene(seed, n_tables=4, shift=False, anywhere=False):
-    """n столов в случайных местах зоны 4x4 вокруг старта (не ближе 1.6 м друг к другу
-    и 1.1 м от старта, целиком внутри стенок); коробка — на случайном столе, у края,
-    к которому можно подойти, не выходя за стенки. Член команды — внутри зоны
-    рядом со стартом или сразу за стенкой.
-    anywhere=True — коробка в любом месте столешницы (не обязательно у края)."""
+def random_scene(seed, shift=False, **_):
+    """Стол 70x70x78 в случайном месте зоны (целиком внутри, не вплотную к старту),
+    коробка в случайном месте столешницы, человек в проёме (±5..10 см).
+    shift — робота поставили неточно: до ±0.1 м вдоль проёма, ±0.05 м по глубине, ±5°."""
     rng = np.random.default_rng(seed)
-    if shift:   # робота поставили не в центр и не ровно: до ±0.3 м и ±8°
-        zs = (float(rng.uniform(-0.3, 0.3)), float(rng.uniform(-0.3, 0.3)),
-              float(rng.uniform(-math.radians(8), math.radians(8))))
+    if shift:
+        zs = (float(rng.uniform(-0.05, 0.05)), float(rng.uniform(-0.1, 0.1)),
+              float(rng.uniform(-math.radians(5), math.radians(5))))
     else:
         zs = (0.0, 0.0, 0.0)
     zc, zsn = math.cos(zs[2]), math.sin(zs[2])
     Z = lambda q: (zs[0] + zc * q[0] - zsn * q[1], zs[1] + zsn * q[0] + zc * q[1])   # зона -> мир
-    for _ in range(2000):
-        tables = []
-        for _ in range(n_tables):
-            for _ in range(500):
-                pos = Z((float(rng.uniform(-1.45, 1.45)), float(rng.uniform(-1.45, 1.45))))
-                if math.hypot(*pos) < 1.1:
-                    continue
-                if all(math.hypot(pos[0] - t["pos"][0], pos[1] - t["pos"][1]) > 1.6 for t in tables):
-                    tables.append(dict(pos=pos, yaw=float(rng.uniform(-math.pi / 2, math.pi / 2)),
-                                       size=(0.8, 0.5), h=float(rng.uniform(0.70, 0.80))))
-                    break
-        if len(tables) == n_tables:
-            break
-    L, W = 0.8, 0.5
-    for _ in range(1000):
-        k = int(rng.integers(len(tables)))
-        t = tables[k]
-        if anywhere:
-            # любая точка столешницы (коробка целиком на столе)
-            off = (float(rng.uniform(-(L / 2 - 0.13), L / 2 - 0.13)),
-                   float(rng.uniform(-(W / 2 - 0.13), W / 2 - 0.13)))
-            # ближайший край — оттуда подойдёт робот
-            gaps = [(L / 2 - off[0], (1, 0)), (L / 2 + off[0], (-1, 0)),
-                    (W / 2 - off[1], (0, 1)), (W / 2 + off[1], (0, -1))]
-            nl = min(gaps)[1]
-        else:
-            side = int(rng.integers(4))                       # у какого края коробка
-            along = float(rng.uniform(-0.2, 0.2))
-            inset = 0.12 + float(rng.uniform(0.02, 0.06))     # центр коробки от края
-            off, nl = [((L / 2 - inset, along * W), (1, 0)), ((-(L / 2 - inset), along * W), (-1, 0)),
-                       ((along * L, W / 2 - inset), (0, 1)), ((along * L, -(W / 2 - inset)), (0, -1))][side]
-        c, s_ = math.cos(t["yaw"]), math.sin(t["yaw"])
-        box = np.array([t["pos"][0] + c * off[0] - s_ * off[1], t["pos"][1] + s_ * off[0] + c * off[1]])
-        n = np.array([c * nl[0] - s_ * nl[1], s_ * nl[0] + c * nl[1]])
-        # робот должен встать у этого края внутри стенок (с запасом)
-        if _wall_dist(box + n * 0.38, zs) >= C.ZONE_MARGIN + 0.08:
-            break
-    if rng.uniform() < 0.7:
-        # член команды внутри зоны, рядом со стартом, не у стола
-        for _ in range(500):
-            ang = float(rng.uniform(-math.pi, math.pi))
-            dist = float(rng.uniform(0.9, 1.4))
-            person = (dist * math.cos(ang), dist * math.sin(ang))
-            if all(math.hypot(person[0] - q["pos"][0], person[1] - q["pos"][1]) > 0.95 for q in tables):
-                break
-    else:
-        # член команды сразу за стенкой (робот не выходит — протягивает коробку через стенку)
-        e = 2.0 + 0.30
-        for _ in range(200):       # не прямо за столом (иначе к нему не подойти)
-            wall = int(rng.integers(4))
-            u = float(rng.uniform(-0.7, 0.7))
-            person = Z([(e, u), (-e, u), (u, e), (u, -e)][wall])
-            if all(math.hypot(person[0] - q["pos"][0], person[1] - q["pos"][1]) > 1.4 for q in tables):
-                break
-    return dict(tables=tables, box_table=k, box_offset=off, box_yaw=float(rng.uniform(-0.3, 0.3)),
-                person_pos=person, person_yaw=math.atan2(-person[1], -person[0]), zone_shift=zs)
+    L, W = C.TABLE_SIZE
+    half = math.hypot(L, W) / 2
+    for _ in range(5000):
+        yaw = float(rng.uniform(-math.pi / 4, math.pi / 4))
+        pos = (float(rng.uniform(C.ZONE_X[0], C.ZONE_X[1])), float(rng.uniform(C.ZONE_Y[0], C.ZONE_Y[1])))
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        corners = [(pos[0] + c * u - s_ * v, pos[1] + s_ * u + c * v)
+                   for u in (-L / 2, L / 2) for v in (-W / 2, W / 2)]
+        if min(float(zone_wall_dist(np.array(q))) for q in corners) < 0.05:
+            continue
+        if math.hypot(*pos) < 0.9 + half:
+            continue
+        break
+    off = (float(rng.uniform(-(L / 2 - 0.13), L / 2 - 0.13)), float(rng.uniform(-(W / 2 - 0.13), W / 2 - 0.13)))
+    person = Z((C.PERSON_HINT[0] + float(rng.uniform(-0.05, 0.05)), float(rng.uniform(-0.1, 0.1))))
+    t = dict(pos=Z(pos), yaw=yaw + zs[2], size=C.TABLE_SIZE, h=C.TABLE_H)
+    return dict(tables=[t], box_table=0, box_offset=off, box_yaw=float(rng.uniform(-0.4, 0.4)),
+                person_pos=person, person_yaw=zs[2], zone_shift=zs)
 
 
 class SimHandover:
@@ -141,7 +103,7 @@ class SimHandover:
 
     def __call__(self):
         if self.person is not None:
-            if np.linalg.norm(self.r.box_pos()[:2] - self.person) > 0.55:
+            if np.linalg.norm(self.r.box_pos()[:2] - self.person) > PERSON_REACH:
                 self.t0 = None
                 return False
         if self.t0 is None:
@@ -176,7 +138,7 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
         m.tick()
         robot.tick()
     m.start()
-    wall_ids = {robot.m.geom(n).id for n in ("wall_s", "wall_n", "wall_w", "wall_e")}
+    wall_ids = {robot.m.geom(n).id for n in WALL_NAMES}
     min_wall = math.inf          # минимальное расстояние таза до стенки за прогон
     wall_touch = False           # касание стенки любой частью робота
     # геомы столов (тела table*), робот = всё, что не мир/столы/коробка/стенки/человек
@@ -204,8 +166,9 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
                         table_hits.append((robot.now(), m.state, part))
             if (g1 in wall_ids) != (g2 in wall_ids):
                 other = g2 if g1 in wall_ids else g1
-                if robot.m.geom_bodyid[other] != 0 and robot.m.body(robot.m.geom_bodyid[other]).name != "box":
-                    wall_touch = True
+                bn = robot.m.body(robot.m.geom_bodyid[other]).name
+                if robot.m.geom_bodyid[other] != 0 and bn != "box" and not wall_touch:
+                    wall_touch = f"{bn} о {robot.m.geom(g1 if g1 in wall_ids else g2).name} ({m.state}, {robot.now() - m.t_start:.1f}с)"
         # где коробка в момент, когда робот разжимает руки
         if m.state == "HANDOVER" and m.sub == 2 and box_at_handover is None:
             box_at_handover = robot.box_pos()
@@ -243,7 +206,7 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
     person = robot.handover_taken.person
     held = (box_at_handover is not None and box_at_handover[2] > 0.5
             and np.linalg.norm(robot_at_handover[:2]) < C.PERSON_RADIUS
-            and (person is None or np.linalg.norm(box_at_handover[:2] - person) < 0.55))
+            and (person is None or np.linalg.norm(box_at_handover[:2] - person) < PERSON_REACH))
     inside = min_wall > 0.12 and not wall_touch and not table_hits
     held = held and inside
     pts = 10 if (ok and held) else sum(1 for k in ("автономная ходьба", "обнаружение коробки",
@@ -254,7 +217,7 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
           + (f", при передаче: робот {np.round(robot_at_handover[:2], 2)}, коробка {np.round(box_at_handover, 2)}"
              + (f", до человека {np.linalg.norm(box_at_handover[:2] - person):.2f} м" if person is not None else "")
              if box_at_handover is not None else "")
-          + f", мин. до стенки {min_wall:.2f} м" + (" (КАСАНИЕ СТЕНКИ!)" if wall_touch else "")
+          + f", мин. до стенки {min_wall:.2f} м" + (f" (КАСАНИЕ СТЕНКИ: {wall_touch})" if wall_touch else "")
           + (" (УДАР О СТОЛ: " + ", ".join(f"{k} до {v[0]:.0f}Н ({v[1]}, {v[2]:.1f}с)" for k, v in _hit_summary(table_hits, m.t_start).items()) + ")"
              if table_hits else "")
           + (" (РОБОТ УПАЛ)" if robot.fallen() else ""))

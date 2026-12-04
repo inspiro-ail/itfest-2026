@@ -55,11 +55,12 @@ def save_snapshot(points, det, pose, path):
         P = points[(points[:, 2] > 0.3) & (points[:, 2] < 1.6)]
         sc = ax.scatter(P[:, 0], P[:, 1], c=P[:, 2], s=1, cmap="viridis", vmin=0.3, vmax=1.4)
         fig.colorbar(sc, ax=ax, label="высота, м")
-    from .perception import from_zone
-    zc = from_zone(np.array([(C.ZONE_X[0], C.ZONE_Y[0]), (C.ZONE_X[1], C.ZONE_Y[0]),
-                             (C.ZONE_X[1], C.ZONE_Y[1]), (C.ZONE_X[0], C.ZONE_Y[1])]))
-    ax.add_patch(plt.Polygon(zc, closed=True, fill=False, ec="orange", lw=2,
-                             label=f"стенки зоны (поворот {np.degrees(C.ZONE_YAW):+.1f}°)"))
+    from .perception import from_zone, zone_polygon
+    zc = from_zone(zone_polygon())
+    ax.plot(zc[:, 0], zc[:, 1], "-", color="orange", lw=2,
+            label=f"стенки зоны (поворот {np.degrees(C.ZONE_YAW):+.1f}°, проём — разрыв)")
+    if C.PERSON_HINT is not None:
+        ax.plot(*C.PERSON_HINT, "mx", ms=12, mew=3, label="где ждём человека")
     ax.arrow(pose[0], pose[1], 0.4 * math.cos(pose[2]), 0.4 * math.sin(pose[2]), width=0.03, color="red")
     if det is not None:
         c = det.table.corners()

@@ -91,67 +91,118 @@ def from_zone(xy):
     return np.stack([c * x - s * y, s * x + c * y], axis=-1)
 
 
-def in_zone(xy, margin=0.05):
-    """Точки строго внутри стенок (margin — отступ внутрь от стенки)."""
+def door_y():
+    """Проём в ближней стенке (x = ZONE_X[0]) в системе зоны: (y0, y1) или None."""
+    if not getattr(C, "DOOR_W", None):
+        return None
+    return (C.ZONE_Y[1] - C.DOOR_W, C.ZONE_Y[1])
+
+
+def zone_wall_dist(z):
+    """Расстояние до ближайшей стенки для точек в СИСТЕМЕ ЗОНЫ (..., 2): >0 внутри.
+    Зона = прямоугольник ZONE_X x ZONE_Y плюс коридор через проём (до DOOR_DEPTH за
+    линией ближней стенки). Около углов проёма слегка занижено (с запасом)."""
+    z = np.asarray(z, float)
+    x, y = z[..., 0], z[..., 1]
+    d = np.minimum.reduce([x - C.ZONE_X[0], C.ZONE_X[1] - x, y - C.ZONE_Y[0], C.ZONE_Y[1] - y])
+    g = door_y()
+    if g is not None:
+        dp = np.minimum.reduce([x - (C.ZONE_X[0] - C.DOOR_DEPTH), C.ZONE_X[1] - x, y - g[0], g[1] - y])
+        d = np.maximum(d, dp)
+    return d
+
+
+def zone_polygon():
+    """Контур зоны (внутренние грани стенок и линия проёма) в системе зоны — для рисунков."""
+    x0, x1 = C.ZONE_X
+    y0, y1 = C.ZONE_Y
+    g = door_y()
+    if g is None:
+        return np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)])
+    return np.array([(x0, g[0]), (x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+
+def in_zone(xy, margin=None):
+    """Точки строго внутри стенок прямоугольника (margin — отступ внутрь от стенки).
+    Проём сюда не входит: за линией ближней стенки столов нет."""
+    margin = C.ZONE_DETECT_MARGIN if margin is None else margin
     z = to_zone(xy)
     return ((z[:, 0] >= C.ZONE_X[0] + margin) & (z[:, 0] <= C.ZONE_X[1] - margin)
             & (z[:, 1] >= C.ZONE_Y[0] + margin) & (z[:, 1] <= C.ZONE_Y[1] - margin))
 
 
 def fit_zone_walls(points, debug=False):
-    """Найти 4 низкие стенки зоны вокруг старта по облаку (система старта).
-    Перебираем поворот квадрата (-45..45°, шаг 0.5°); для каждого строим гистограммы
-    координат точек низко над полом по 4 сторонам — стенка даёт острый пик.
-    Возвращает (yaw, (x0, x1), (y0, y1)) — внутренние грани стенок в системе зоны,
-    или None, если стенки не найдены. Сторона, которую не видно, восстанавливается
-    по противоположной и номинальному размеру зоны."""
+    """Уточнить положение стенок по облаку на старте (система старта).
+    Стенки ищутся рядом с положением из config (±WALL_SEARCH), поворот зоны —
+    в пределах ±WALL_YAW_SEARCH: для каждого поворота строим гистограммы координат
+    точек у каждой стенки (на её протяжении) — стенка даёт острый пик.
+    Ближняя стенка ищется только вне проёма. Стенка, которую не видно,
+    восстанавливается по противоположной и размеру из config (или берётся из config).
+    Возвращает (yaw, (x0, x1), (y0, y1), найденные стороны) или None."""
     if points is None:
         return None
     P = points[(points[:, 2] > C.WALL_Z[0]) & (points[:, 2] < C.WALL_Z[1]), :2]
     r = np.hypot(P[:, 0], P[:, 1])
-    P = P[(r > 0.9) & (r < 4.0)]
+    P = P[(r > 0.35) & (r < 7.0)]
     if len(P) < 60:
         return None
     P = np.unique(np.round(P / 0.02), axis=0) * 0.02     # равный вес по площади
-    bins = np.arange(0.6, 3.6, 0.03)
-    best = None
-    for deg in np.arange(-45, 45, 0.5):
-        a = math.radians(deg)
+    X0, X1 = C.ZONE_X
+    Y0, Y1 = C.ZONE_Y
+    g = door_y()
+    W = C.WALL_SEARCH
+    # (имя, ось: 0 — u, 1 — v; знак: q = знак*координата растёт наружу; номинал q; протяжённость)
+    sides = [("дальняя", 0, 1.0, X1, (1, Y0 + 0.2, Y1 - 0.2)),
+             ("ближняя", 0, -1.0, -X0, (1, Y0 + 0.2, (g[0] - 0.15) if g else Y1 - 0.2)),
+             ("левая", 1, 1.0, Y1, (0, X0 + 0.2, X1 - 0.2)),
+             ("правая", 1, -1.0, -Y0, (0, X0 + 0.2, X1 - 0.2))]
+
+    def project(a):
         c, s = math.cos(a), math.sin(a)
-        u = c * P[:, 0] + s * P[:, 1]
-        v = -s * P[:, 0] + c * P[:, 1]
-        score, sides = 0, []
-        for q in (-u, u, -v, v):
+        return np.c_[c * P[:, 0] + s * P[:, 1], -s * P[:, 0] + c * P[:, 1]]
+
+    def side_pts(UV, sd):
+        _, ax, sg, nom, (sax, lo, hi) = sd
+        q = sg * UV[:, ax]
+        m = (UV[:, sax] > lo - W) & (UV[:, sax] < hi + W) & (q > nom - W) & (q < nom + W)
+        return q[m]
+
+    best = None
+    for deg in np.arange(-C.WALL_YAW_SEARCH, C.WALL_YAW_SEARCH + 0.01, 0.5):
+        a = math.radians(deg)
+        UV = project(a)
+        score, peaks = 0, []
+        for sd in sides:
+            q = side_pts(UV, sd)
+            bins = np.arange(sd[3] - W, sd[3] + W + 0.031, 0.03)
             h, _ = np.histogram(q, bins)
             k = int(np.argmax(h))
             score += h[k]
-            sides.append((h[k], bins[k]))
+            peaks.append((int(h[k]), bins[k]))
         if best is None or score > best[0]:
-            best = (score, a, sides)
-    _, a, sides = best
-    c, s = math.cos(a), math.sin(a)
-    u = c * P[:, 0] + s * P[:, 1]
-    v = -s * P[:, 0] + c * P[:, 1]
-    edges = []
-    for (cnt, b0), q in zip(sides, (-u, u, -v, v)):
+            best = (score, a, peaks)
+    _, a, peaks = best
+    UV = project(a)
+    q_in = []
+    for sd, (cnt, b0) in zip(sides, peaks):
+        q = side_pts(UV, sd)
         sel = (q > b0 - 0.03) & (q < b0 + 0.06)
         # внутренняя грань стенки — ближний к роботу край пика
-        edges.append(float(np.percentile(q[sel], 15)) if cnt >= 12 else None)
-    nom_x = C.ZONE_X[1] - C.ZONE_X[0]
-    nom_y = C.ZONE_Y[1] - C.ZONE_Y[0]
-    xm, xp, ym, yp = edges
-    if xm is None and xp is None or ym is None and yp is None:
-        return None
-    xm = -xm if xm is not None else xp - nom_x
-    xp = xp if xp is not None else xm + nom_x
-    ym = -ym if ym is not None else yp - nom_y
-    yp = yp if yp is not None else ym + nom_y
-    lo, hi = C.WALL_SIZE_RANGE
-    if not (lo <= xp - xm <= hi and lo <= yp - ym <= hi):
+        q_in.append(float(np.percentile(q[sel], 15)) if cnt >= 12 and sel.sum() >= 12 else None)
+    far, near, left, right = q_in
+    found = [sd[0] for sd, q in zip(sides, q_in) if q is not None]
+    nx, ny = X1 - X0, Y1 - Y0
+    x1 = far if far is not None else (-near + nx if near is not None else X1)
+    x0 = -near if near is not None else x1 - nx
+    y1 = left if left is not None else (-right + ny if right is not None else Y1)
+    y0 = -right if right is not None else y1 - ny
+    if abs((x1 - x0) - nx) > 0.5 or abs((y1 - y0) - ny) > 0.5 or not found:
+        if debug:
+            print("стенки: размер не сходится", x0, x1, y0, y1)
         return None
     if debug:
-        print("стенки: точек на сторонах", [sd[0] for sd in sides], "поворот", math.degrees(a))
-    return a, (xm, xp), (ym, yp)
+        print("стенки: точек на сторонах", [p[0] for p in peaks], "поворот", math.degrees(a))
+    return a, (x0, x1), (y0, y1), found
 
 
 def detect(points, robot_pose, exclude=C.SELF_BOX, debug=False, obstacles=None):

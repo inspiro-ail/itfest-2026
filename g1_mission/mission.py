@@ -20,8 +20,8 @@ import numpy as np
 
 from . import config as C
 from .arm_ik import ARMS_HOME, ArmKinematics
-from .perception import (Rect, ScanBuffer, detect, detect_people, fit_zone_walls,
-                         from_zone, to_zone)
+from .perception import (Rect, ScanBuffer, detect, detect_people, door_y, fit_zone_walls,
+                         from_zone, to_zone, zone_wall_dist)
 
 # зона из config (до уточнения по стенкам); каждый запуск миссии начинает с неё
 _ZONE_DEFAULT = (C.ZONE_X, C.ZONE_Y, C.ZONE_YAW)
@@ -68,8 +68,7 @@ def _seg_hits_rect(a, b, rect, margin):
 
 def wall_dist(p):
     """Расстояние от точки (система старта) до ближайшей стенки (>0 внутри, <0 снаружи)."""
-    z = to_zone(p[:2])
-    return min(z[0] - C.ZONE_X[0], C.ZONE_X[1] - z[0], z[1] - C.ZONE_Y[0], C.ZONE_Y[1] - z[1])
+    return float(zone_wall_dist(to_zone(p[:2])))
 
 
 def in_zone_pt(p, margin=0.0):
@@ -80,9 +79,13 @@ def clamp_zone(p, margin=None):
     """Ближайшая к p точка внутри зоны, отстоящая от стенок не меньше margin."""
     margin = C.ZONE_MARGIN if margin is None else margin
     z = to_zone(p[:2])
-    z = np.array([np.clip(z[0], C.ZONE_X[0] + margin, C.ZONE_X[1] - margin),
-                  np.clip(z[1], C.ZONE_Y[0] + margin, C.ZONE_Y[1] - margin)])
-    return from_zone(z)
+    boxes = [(C.ZONE_X[0] + margin, C.ZONE_X[1] - margin, C.ZONE_Y[0] + margin, C.ZONE_Y[1] - margin)]
+    g = door_y()
+    if g is not None and g[1] - g[0] > 2 * margin:     # коридор через проём
+        boxes.append((C.ZONE_X[0] - C.DOOR_DEPTH + margin, C.ZONE_X[1] - margin, g[0] + margin, g[1] - margin))
+    cands = [np.array([np.clip(z[0], b[0], max(b[0], b[1])), np.clip(z[1], b[2], max(b[2], b[3]))])
+             for b in boxes]
+    return from_zone(min(cands, key=lambda q: np.linalg.norm(q - z)))
 
 
 def rect_dist(rect, p):
@@ -130,6 +133,24 @@ def _astar(free, cost, s, g):
 
 
 def plan_path(start, goal, rects, clearance=C.TABLE_CLEARANCE, res=0.07):
+    """Путь с проходом через проём строго по его оси: выходя из проёма, робот сначала
+    идёт прямо до точки DOOR_GATE вглубь зоны и только потом поворачивает (иначе руки
+    задевают торец стенки); входя — наоборот."""
+    g = door_y()
+    if g is None:
+        return _plan_path(start, goal, rects, clearance, res)
+    start, goal = np.asarray(start, float), np.asarray(goal, float)
+    zs, zg = to_zone(start), to_zone(goal)
+    gate = from_zone(np.array([C.ZONE_X[0] + C.DOOR_GATE, (g[0] + g[1]) / 2]))
+    near = C.ZONE_X[0] + 0.35
+    if zs[0] < near and zg[0] > C.ZONE_X[0] + C.DOOR_GATE:
+        return [gate] + _plan_path(gate, goal, rects, clearance, res)
+    if zg[0] < near and zs[0] > C.ZONE_X[0] + C.DOOR_GATE:
+        return _plan_path(start, gate, rects, clearance, res) + [goal]
+    return _plan_path(start, goal, rects, clearance, res)
+
+
+def _plan_path(start, goal, rects, clearance=C.TABLE_CLEARANCE, res=0.07):
     """Путь start->goal в обход всех столов: A* по сетке + спрямление.
     Если коридор узкий — запас до столов постепенно уменьшается.
     Выходить за стенки зоны НЕЛЬЗЯ: путь держится не ближе ZONE_MARGIN к стенкам
@@ -138,24 +159,24 @@ def plan_path(start, goal, rects, clearance=C.TABLE_CLEARANCE, res=0.07):
     if isinstance(rects, Rect):
         rects = [rects]
     rects = [r for r in (rects or []) if r is not None]
-    if not rects:
+    if not rects and door_y() is None:
         return [goal]                          # зона выпуклая: прямая между точками внутри — внутри
     # всё планирование — в системе зоны (оси вдоль стенок)
     goal_s = goal
     start, goal = to_zone(start), to_zone(goal)
     rects = [Rect(*to_zone((r.cx, r.cy)), r.w, r.h, r.yaw - C.ZONE_YAW) for r in rects]
-    zone_wd = lambda q: min(q[0] - C.ZONE_X[0], C.ZONE_X[1] - q[0], q[1] - C.ZONE_Y[0], C.ZONE_Y[1] - q[1])
-    x0, x1 = C.ZONE_X[0] - res, C.ZONE_X[1] + res
+    zone_wd = lambda q: float(zone_wall_dist(q))
+    x0, x1 = C.ZONE_X[0] - res - (C.DOOR_DEPTH if door_y() is not None else 0.0), C.ZONE_X[1] + res
     y0, y1 = C.ZONE_Y[0] - res, C.ZONE_Y[1] + res
     xs = np.arange(x0, x1 + res / 2, res)
     ys = np.arange(y0, y1 + res / 2, res)
     X, Y = np.meshgrid(xs, ys, indexing="ij")
     D = _rects_dist_grid(X, Y, rects)
-    W = np.minimum.reduce([X - C.ZONE_X[0], C.ZONE_X[1] - X, Y - C.ZONE_Y[0], C.ZONE_Y[1] - Y])
+    W = zone_wall_dist(np.stack([X, Y], axis=-1))
     cost = 1.0 + np.clip(0.8 - D, 0, None) * 2.0       # держаться подальше от столов
     cost = cost + np.clip(0.7 - W, 0, None) * 2.0      # ... и от стенок
-    ds = min(rect_dist(r, start) for r in rects)
-    dg = min(rect_dist(r, goal) for r in rects)
+    ds = min((rect_dist(r, start) for r in rects), default=9.0)
+    dg = min((rect_dist(r, goal) for r in rects), default=9.0)
     ws, wg = zone_wd(start), zone_wd(goal)
 
     def idx(p):
@@ -298,11 +319,13 @@ class Mission:
         if z is None:
             self.log(f"стенки зоны НЕ найдены — зона из config: X={C.ZONE_X}, Y={C.ZONE_Y}")
             return
-        a, zx, zy = z
+        a, zx, zy, found = z
         C.ZONE_YAW, C.ZONE_X, C.ZONE_Y = a, zx, zy
-        self.log(f"стенки найдены: поворот {math.degrees(a):+.1f}°, X=({zx[0]:+.2f},{zx[1]:+.2f}) "
-                 f"Y=({zy[0]:+.2f},{zy[1]:+.2f}) — до стенок от старта: "
-                 f"{min(-zx[0], zx[1], -zy[0], zy[1]):.2f} м")
+        g = door_y()
+        self.log(f"стенки найдены ({', '.join(found)}): поворот {math.degrees(a):+.1f}°, "
+                 f"X=({zx[0]:+.2f},{zx[1]:+.2f}) Y=({zy[0]:+.2f},{zy[1]:+.2f})"
+                 + (f", проём Y=({g[0]:+.2f},{g[1]:+.2f})" if g else "")
+                 + f" — запас до стенок на старте: {wall_dist(np.zeros(2)):.2f} м")
 
     # ---------- локализация по карте старта ----------
     def build_map(self):
@@ -407,23 +430,49 @@ class Mission:
         c, s = math.cos(th), math.sin(th)
         vw = np.array([c * vx - s * vy, s * vx + c * vy])
         guarded = False
-        for axis, lo, hi in ((0, *C.ZONE_X), (1, *C.ZONE_Y)):
-            for d, sgn in ((pz[axis] - lo, -1.0), (hi - pz[axis], 1.0)):
+        xlo, (ylo, yhi) = C.ZONE_X[0], C.ZONE_Y
+        yguard = xguard = C.WALL_GUARD
+        g = door_y()
+        if g is not None:
+            # в коридоре проёма ближней стенки нет — граница дальше (DOOR_DEPTH)
+            if g[0] + C.DOOR_SIDE <= pz[1] <= g[1] - C.DOOR_SIDE:
+                xlo = C.ZONE_X[0] - C.DOOR_DEPTH
+                xguard = C.DOOR_LINE_GUARD   # за линией стенки нет — граница условная
+            # за линией ближней стенки — бока проёма
+            if pz[0] < C.ZONE_X[0]:
+                ylo, yhi = max(ylo, g[0]), min(yhi, g[1])
+                yguard = C.DOOR_SIDE        # бока проёма — торцы стенок, а не стенка вдоль пути
+        for axis, lo, hi, g_lo, g_hi in ((0, xlo, C.ZONE_X[1], xguard, C.WALL_GUARD),
+                                         (1, ylo, yhi, yguard, yguard)):
+            for d, sgn, guard in ((pz[axis] - lo, -1.0, g_lo), (hi - pz[axis], 1.0, g_hi)):
                 toward = sgn * vw[axis]                 # >0 — движение к этой стенке
                 # к стенке — не быстрее, чем успеем остановиться (робот проходит ~0.2 м после стопа)
-                vmax = max(0.0, C.WALL_SLOW_K * (d - C.WALL_GUARD))
+                vmax = max(0.0, C.WALL_SLOW_K * (d - guard))
                 if toward > vmax:
                     vw[axis] = sgn * vmax
-                    guarded = guarded or d < C.WALL_GUARD + 0.1
+                    guarded = guarded or d < guard + 0.1
                 # реально едем к стенке быстрее допустимого — тормозим командой в обратную сторону
                 over = sgn * self._v_meas[axis] - vmax - 0.05
-                if d < C.WALL_GUARD + 0.5 and over > 0:
+                if d < guard + 0.5 and over > 0:
                     vw[axis] = sgn * min(sgn * vw[axis], vmax) - sgn * min(0.4, 1.5 * over)
                     guarded = True
                 # уже в опасной полосе — мягко отталкиваем внутрь
-                if d < C.WALL_GUARD:
-                    vw[axis] = -sgn * min(0.15, 0.10 + 1.0 * (C.WALL_GUARD - d))
+                if d < guard:
+                    vw[axis] = -sgn * min(0.15, 0.10 + 1.0 * (guard - d))
                     guarded = True
+        # торцы ближней стенки у проёма — углы, которых нет в проверке по осям
+        if g is not None:
+            for cy in (g[0],) + ((g[1],) if g[1] < C.ZONE_Y[1] - 0.01 else ()):
+                guarded |= self._guard_point(pz, vw, np.array([C.ZONE_X[0], cy]), C.CORNER_GUARD)
+        # столы — на переходах (у стола при захвате к нему подходят намеренно)
+        if self.state in ("GOTO", "RETURN", "GO_PERSON", "SEARCH", "FIND_PERSON", "BACKOFF"):
+            for r in self.obstacle_rects():
+                u, v = r.to_local(*p[:2])
+                cu = float(np.clip(u, -r.w / 2, r.w / 2))
+                cv = float(np.clip(v, -r.h / 2, r.h / 2))
+                cr, sr = math.cos(r.yaw), math.sin(r.yaw)
+                q = np.array([r.cx + cr * cu - sr * cv, r.cy + sr * cu + cr * cv])
+                guarded |= self._guard_point(pz, vw, to_zone(q), C.TABLE_GUARD, soft=True)
         if guarded:
             vx, vy = c * vw[0] + s * vw[1], -s * vw[0] + c * vw[1]
             if not getattr(self, "_wall_warned", False):
@@ -613,6 +662,27 @@ class Mission:
                     table_z=det.table_z)
 
     # ---------- движение ----------
+    @staticmethod
+    def _guard_point(pz, vw, q, guard, soft=False):
+        """Ограничить скорость vw (система зоны, меняется на месте) в сторону точки q:
+        не быстрее WALL_SLOW_K*(d - guard); ближе guard — отталкивание
+        (soft — только запрет движения к точке). Возвращает True, если вмешался."""
+        r = pz - q
+        d = float(np.linalg.norm(r))
+        if d < 1e-6 or d > guard + 0.6:
+            return False
+        n = r / d
+        toward = -float(np.dot(vw, n))
+        vmax = max(0.0, C.WALL_SLOW_K * (d - guard))
+        hit = False
+        if toward > vmax:
+            vw += n * (toward - vmax)
+            hit = d < guard + 0.1
+        if d < guard and not soft:
+            vw += n * min(0.15, 0.10 + 1.0 * (guard - d))
+            hit = True
+        return hit
+
     def turn_in_place(self, wz):
         """Поворот на месте с удержанием точки: с коробкой в руках поворот сам по себе
         сносит робота вбок (до 0.2 м/с) — подруливаем обратно к точке начала поворота."""
@@ -829,8 +899,10 @@ class Mission:
                 self.plan = self.plan_approach(self.det, prefer=self.plan["normal"])
                 self.path = plan_path(p[:2], self.plan["pre"][:2], self.obstacle_rects(), C.TABLE_CLEARANCE + self.extra_clear)
         dist_pre = np.linalg.norm(self.plan["pre"][:2] - p[:2])
-        # заранее поднимаем руки в "готовность", чтобы не терять время у стола
-        if dist_pre < 0.9 and not self.arms_on:
+        # заранее поднимаем руки в "готовность", чтобы не терять время у стола, но не
+        # во время разворота (вытянутые руки заметают стенки/стол)
+        if (dist_pre < 0.9 and not self.arms_on
+                and abs(wrap(self.plan["pre"][2] - p[2])) < math.radians(20)):
             self.grasp = None
             pelvis_h = self.r.pelvis_height() or C.PELVIS_HEIGHT
             rel = np.r_[C.GRASP_BOX_X, 0.0, self.plan["box"][2]]
@@ -844,8 +916,13 @@ class Mission:
     def _align(self, st):
         # фаза 0: довернуться лицом к коробке в точке подготовки
         if self.sub == 0:
-            if not self.align_to(self.plan["pre"], 0.08, math.radians(6)) and st < 3.0:
+            if not self.align_to(self.plan["pre"], 0.08, math.radians(6)) and st < 6.0:
                 return
+            if not self.arms_on:
+                pelvis_h = self.r.pelvis_height() or C.PELVIS_HEIGHT
+                rel = np.r_[C.GRASP_BOX_X, 0.0, self.plan["box"][2]]
+                self.grasp = None
+                self.arms(self.grasp_targets(rel, self.plan["width"], pelvis_h)["ready"][0], 1.2)
             self.move(0, 0, 0)
             self.buf.clear()
             self.det = None
@@ -880,6 +957,12 @@ class Mission:
             self.sub_t = self.r.now()
         # фаза 1: подшагиваем к точке захвата
         if self.sub == 1:
+            # сначала довернуться на месте: поворот на ходу у стола заносит ноги в ножки стола
+            p = self.pose()
+            e = wrap(self.plan["stand"][2] - p[2])
+            if abs(e) > math.radians(15) and self.r.now() - self.sub_t < 4.0:
+                self.turn_in_place(float(np.clip(1.5 * e, -C.TURN_RATE, C.TURN_RATE)))
+                return
             # к столу — медленно: ноги не успевают затормозить, и робот проскакивает
             # точку захвата (колени задевают стол)
             ok = self.align_to(self.plan["stand"], kx=0.8, vx_max=0.2)
@@ -992,11 +1075,21 @@ class Mission:
         self.hold_position(max_fwd=0.0, ff_vx=ff)
 
     def _retry(self, st):
-        # отходим назад и заново меряем коробку из точки подготовки
-        if st < 0.5:
+        # руки раскрыты у коробки -> поднять их над столом и отвести назад ->
+        # только потом отходить (иначе запястья цепляют край столешницы)
+        if st < 0.6:
             self.move(0, 0, 0)
             return
-        if st < 1.7:
+        if st < 1.3:
+            if self.sub == 0:
+                self.sub = 1
+                tl, tr = self.grasp["open"][2]
+                up = lambda t: [t[0] - 0.08, t[1], t[2] + 0.10]
+                q, _ = self.kin.ik(up(tl), up(tr), q_init=self.grasp["open"][0])
+                self.arms(q, 0.6)
+            self.move(0, 0, 0)
+            return
+        if st < 2.5:
             self.move(-C.BACK_SPEED, 0, 0)
             return
         self.arms(self.arm_goal("ready"), 0.6)
@@ -1019,7 +1112,8 @@ class Mission:
             self.move(-C.BACK_SPEED, vy, wz)
             return
         self.move(0, 0, 0)
-        self.path = plan_path(self.pose()[:2], np.zeros(2), self.obstacle_rects(), C.TABLE_CLEARANCE + self.extra_clear)
+        home = self.turn_spot() if self.turn_spot() is not None else np.zeros(2)
+        self.path = plan_path(self.pose()[:2], home, self.obstacle_rects(), C.TABLE_CLEARANCE + self.extra_clear)
         self.set_state("RETURN", f"путь: {[tuple(np.round(p, 2)) for p in self.path]}")
 
     def _return(self, st):
@@ -1033,7 +1127,18 @@ class Mission:
                 self.move(0, 0, 0)
                 self.sub = 1
             return
-        if self.sub == 1:
+        if self.sub == 1 and self.turn_spot() is not None:
+            # в зоне, где есть место, разворачиваемся лицом к человеку, и только потом
+            # входим в проём (разворот с коробкой в проёме задевает стенки)
+            p = self.pose()
+            d = np.array(C.PERSON_HINT, float) - p[:2]
+            e = wrap(math.atan2(d[1], d[0]) - p[2])
+            if abs(e) > math.radians(12) and st < 25.0:
+                self.turn_in_place(float(np.clip(1.5 * e, -C.TURN_RATE, C.TURN_RATE)))
+                return
+            self.move(0, 0, 0)
+            self.sub = 2
+        if self.sub in (1, 2):
             self.stage("возврат в исходную позицию с коробкой")
             if C.PERSON_SEARCH:
                 self.set_state("FIND_PERSON")
@@ -1051,7 +1156,10 @@ class Mission:
     def find_person(self):
         """Ближайший к старту человек (центр тела, а не видимой поверхности)."""
         p = self.pose()
-        ps = detect_people(self.buf.points(), np.zeros(2), C.PERSON_RADIUS, robot_pose=p)
+        if C.PERSON_HINT is not None:
+            ps = detect_people(self.buf.points(), np.array(C.PERSON_HINT, float), C.PERSON_HINT_R, robot_pose=p)
+        else:
+            ps = detect_people(self.buf.points(), np.zeros(2), C.PERSON_RADIUS, robot_pose=p)
         if not ps:
             return None
         xy = ps[0].xy.copy()
@@ -1060,11 +1168,29 @@ class Mission:
             xy += 0.12 * d / np.linalg.norm(d)       # лидар видит переднюю поверхность тела
         return xy
 
+    def turn_spot(self):
+        """Точка разворота с коробкой: на оси проёма, TURN_DIST вглубь зоны (система старта)."""
+        g = door_y()
+        if g is None or C.TURN_DIST is None or C.PERSON_HINT is None:
+            return None
+        return from_zone(np.array([C.ZONE_X[0] + C.TURN_DIST, (g[0] + g[1]) / 2 + C.TURN_SHIFT]))
+
+    def door_handover_goal(self, person):
+        """Человек за проёмом: встаём на оси проёма как можно ближе к нему
+        (DOOR_DEPTH/HANDOVER_WALL_MARGIN), лицом к человеку."""
+        g = door_y()
+        x = max(C.ZONE_X[0] - C.DOOR_DEPTH + C.HANDOVER_WALL_MARGIN, to_zone(person)[0] + C.HANDOVER_DIST)
+        q = from_zone(np.array([x, (g[0] + g[1]) / 2]))
+        d = person - q
+        return np.array([q[0], q[1], math.atan2(d[1], d[0])])
+
     def person_goal(self, person):
         """Где встать для передачи: лицом к человеку, примерно на HANDOVER_DIST от него,
         внутри стенок (человек за стенкой — встаём у стенки) и не вплотную к столам.
         Из подходящих точек — ближайшая к человеку, при равенстве — к роботу."""
         p = self.pose()
+        if door_y() is not None and C.PERSON_HINT is not None and to_zone(person)[0] < C.ZONE_X[0] + 0.3:
+            return self.door_handover_goal(person)
         rects = self.obstacle_rects()
         d0 = p[:2] - person
         a0 = math.atan2(d0[1], d0[0]) if np.linalg.norm(d0) > 0.2 else math.atan2(-person[1], -person[0])
@@ -1110,6 +1236,14 @@ class Mission:
             self.set_state("GO_PERSON")
             return
         if st > C.PERSON_WAIT:
+            if C.PERSON_HINT is not None:
+                # человек всегда на одном месте: идём туда, даже если лидар его не видит
+                self.person = np.array(C.PERSON_HINT, float)
+                self.person_target = self.person_goal(self.person)
+                self.log(f"человека лидаром не видно — протягиваю туда, где он должен стоять "
+                         f"({self.person[0]:+.2f},{self.person[1]:+.2f})")
+                self.set_state("GO_PERSON")
+                return
             self.log("человека рядом не видно — отдаю коробку здесь")
             self.set_state("HANDOVER")
 
@@ -1144,7 +1278,7 @@ class Mission:
                 return
             self.sub = 3
             self.go_t0 = st
-        if self.align_to(self.person_target, 0.10, math.radians(10)) or st - self.go_t0 > 6.0:
+        if self.align_to(self.person_target, 0.06, math.radians(8)) or st - self.go_t0 > 8.0:
             self.move(0, 0, 0)
             self.set_state("HANDOVER", "перед человеком")
 

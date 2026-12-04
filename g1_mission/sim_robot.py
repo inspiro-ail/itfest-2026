@@ -22,6 +22,8 @@ sys.path.insert(0, os.path.join(ROOT, "g1_walk"))
 from room_walk import NumpyPolicy, gravity_orientation  # noqa: E402
 
 G = mujoco.mjtGeom
+SIM_WALL_H = 1.0          # высокие стенки арены
+WALL_NAMES = ("wall_far", "wall_left", "wall_right", "wall_near")
 
 
 def yaw_of(q):
@@ -69,18 +71,21 @@ def build_scene(table_pos=(1.3, 0.4), table_yaw=0.3, table_size=(1.0, 0.6), tabl
     spec.add_material(name="grid", textures=["", "grid"], texrepeat=[8, 8], texuniform=True)
     w.add_geom(name="floor", type=G.mjGEOM_PLANE, size=[0, 0, 0.05], material="grid", group=0)
     w.add_light(pos=[2, 0, 4], dir=[0, 0, -1], type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL, castshadow=0)
-    # зона 4x4 вокруг старта, огорожена низкими стенками (робот их не должен пересекать)
-    WALL_H, WALL_T = 0.20, 0.05
-    zx0, zx1 = -2.0, 2.0
-    zy0, zy1 = -2.0, 2.0
-    hx, hy = (zx1 - zx0) / 2 + WALL_T, (zy1 - zy0) / 2 + WALL_T
+    # арена из config (в системе зоны = системе старта при zone_shift = 0): стенки по
+    # внутренним граням ZONE_X/ZONE_Y, в ближней стенке проём DOOR_W у левой стенки
+    WALL_H, WALL_T = SIM_WALL_H, 0.05
+    zx0, zx1 = C.ZONE_X
+    zy0, zy1 = C.ZONE_Y
     zb = w.add_body(name="zone", pos=[zone_shift[0], zone_shift[1], 0],
                     quat=[math.cos(zone_shift[2] / 2), 0, 0, math.sin(zone_shift[2] / 2)])
-    for name, pos, size in (("wall_s", [0, zy0 - WALL_T / 2, WALL_H / 2], [hx, WALL_T / 2, WALL_H / 2]),
-                            ("wall_n", [0, zy1 + WALL_T / 2, WALL_H / 2], [hx, WALL_T / 2, WALL_H / 2]),
-                            ("wall_w", [zx0 - WALL_T / 2, 0, WALL_H / 2], [WALL_T / 2, hy, WALL_H / 2]),
-                            ("wall_e", [zx1 + WALL_T / 2, 0, WALL_H / 2], [WALL_T / 2, hy, WALL_H / 2])):
-        zb.add_geom(name=name, type=G.mjGEOM_BOX, pos=pos, size=size, rgba=[1, 0.85, 0.1, 1], group=0)
+    gy0 = zy1 - C.DOOR_W if C.DOOR_W else zy1
+    walls = [("wall_far", (zx1, zx1 + WALL_T), (zy0 - WALL_T, zy1 + WALL_T)),
+             ("wall_left", (zx0 - WALL_T, zx1 + WALL_T), (zy1, zy1 + WALL_T)),
+             ("wall_right", (zx0 - WALL_T, zx1 + WALL_T), (zy0 - WALL_T, zy0)),
+             ("wall_near", (zx0 - WALL_T, zx0), (zy0 - WALL_T, gy0))]
+    for name, (ax, bx_), (ay, by_) in walls:
+        zb.add_geom(name=name, type=G.mjGEOM_BOX, pos=[(ax + bx_) / 2, (ay + by_) / 2, WALL_H / 2],
+                    size=[(bx_ - ax) / 2, (by_ - ay) / 2, WALL_H / 2], rgba=[1, 0.85, 0.1, 1], group=0)
     # столы
     th = 0.03
     for i, t in enumerate(tables):
@@ -109,7 +114,7 @@ def build_scene(table_pos=(1.3, 0.4), table_yaw=0.3, table_size=(1.0, 0.6), tabl
                  rgba=[0.75, 0.55, 0.3, 1], group=0, friction=[1.2, 0.02, 0.001], condim=4)
     if distractor:
         # рабочий стол команды с ноутбуком ВНЕ зоны — не должен приниматься за цель
-        d = w.add_body(name="work_table", pos=[0.0, -2.9, 0])
+        d = w.add_body(name="work_table", pos=[-1.2, -2.0, 0])
         d.add_geom(type=G.mjGEOM_BOX, pos=[0, 0, 0.735], size=[0.6, 0.35, 0.015], rgba=[0.8, 0.8, 0.8, 1], group=0)
         d.add_geom(type=G.mjGEOM_BOX, pos=[0, 0, 0.36], size=[0.55, 0.3, 0.36], rgba=[0.5, 0.5, 0.5, 1], group=0)
         d.add_geom(type=G.mjGEOM_BOX, pos=[0.1, 0, 0.85], size=[0.15, 0.12, 0.10], rgba=[0.1, 0.1, 0.1, 1], group=0)
