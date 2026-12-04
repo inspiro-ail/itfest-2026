@@ -78,6 +78,7 @@ def decode_pointcloud2(msg):
 
 
 class RealRobot:
+    STAND_COMP = C.REAL_STAND_COMP   # см. config: недолёт к точке захвата на проскакивание
     def __init__(self, iface=None, kin=None, log=print):
         from unitree_sdk2py.core.channel import (ChannelFactoryInitialize, ChannelPublisher,
                                                  ChannelSubscriber)
@@ -197,6 +198,13 @@ class RealRobot:
         if getattr(self, "_stand", False):
             self.cmd[:] = 0
             return
+        # реальный G1 почти не шагает при |v| < MIN_VX: явные малые команды поднимаем
+        # до MIN_VX (иначе последние сантиметры у стола он не проходит), совсем малые — ноль
+        v = math.hypot(vx, vy)
+        if v < C.MIN_STEP_CMD:
+            vx = vy = 0.0
+        elif v < C.MIN_VX:
+            vx, vy = vx * C.MIN_VX / v, vy * C.MIN_VX / v
         self.cmd[:] = [vx, vy, wz]
 
     def stop(self):
@@ -338,7 +346,7 @@ class RealRobot:
         if self.low is None:
             return
         target_w = 1.0 if self.arm_enable else 0.0
-        rate = C.CONTROL_DT / (0.5 if self.arm_enable else 1.0)
+        rate = C.CONTROL_DT / (1.0 if self.arm_enable else 1.5)
         self.arm_weight += float(np.clip(target_w - self.arm_weight, -rate, rate))
         if self.arm_weight <= 0.0 and not self.arm_enable:
             if self.arm_target is None:

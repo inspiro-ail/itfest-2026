@@ -288,11 +288,14 @@ def main():
                     help="прогнать N случайных расстановок без окна, сводка")
     ap.add_argument("--vision", action="store_true", help="камера + Gemini (нужен ключ)")
     ap.add_argument("--lidar", action="store_true", help="восприятие по лидару (по умолчанию — камера глубины)")
+    ap.add_argument("--grasp-only", action="store_true",
+                    help="подойти с опущенными руками, взять коробку, приподнять, поставить обратно")
     ap.add_argument("--goto-only", action="store_true", help="дойти до коробки и остановиться перед ней")
     a = ap.parse_args()
     C.VISION = a.vision
     C.SENSOR = "lidar" if a.lidar else "camera"
     C.STOP_IN_FRONT = a.goto_only
+    C.GRASP_ONLY = a.grasp_only
     kin = ArmKinematics(wrist_dof=C.WRIST_DOF)
     one = lambda sd: random_scene(sd, n_tables=1, shift=a.shift, anywhere=True)
     if a.one_all:

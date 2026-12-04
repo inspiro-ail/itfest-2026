@@ -103,6 +103,8 @@ def zone_wall_dist(z):
     Зона = прямоугольник ZONE_X x ZONE_Y плюс коридор через проём (до DOOR_DEPTH за
     линией ближней стенки). Около углов проёма слегка занижено (с запасом)."""
     z = np.asarray(z, float)
+    if not C.WALLS_ENABLED:
+        return np.full(z.shape[:-1], 10.0) if z.ndim > 1 else 10.0   # стенок нет
     x, y = z[..., 0], z[..., 1]
     d = np.minimum.reduce([x - C.ZONE_X[0], C.ZONE_X[1] - x, y - C.ZONE_Y[0], C.ZONE_Y[1] - y])
     g = door_y()
@@ -125,6 +127,10 @@ def zone_polygon():
 def in_zone(xy, margin=None):
     """Точки строго внутри стенок прямоугольника (margin — отступ внутрь от стенки).
     Проём сюда не входит: за линией ближней стенки столов нет."""
+    if not C.WALLS_ENABLED:
+        # стенок нет: столы/людей ищем в круге DETECT_RADIUS от старта
+        xy = np.asarray(xy, float)
+        return np.hypot(xy[:, 0], xy[:, 1]) <= C.DETECT_RADIUS
     margin = C.ZONE_DETECT_MARGIN if margin is None else margin
     z = to_zone(xy)
     return ((z[:, 0] >= C.ZONE_X[0] + margin) & (z[:, 0] <= C.ZONE_X[1] - margin)
@@ -361,6 +367,7 @@ def find_table_candidate(points, robot_xy=None):
     крупного кластера размером со стол, или None."""
     if points is None or len(points) < 20:
         return None
+    high = points[(points[:, 2] > 1.05) & (points[:, 2] < 2.0), :2]
     P = points[(points[:, 2] > 0.08) & (points[:, 2] < C.TABLE_Z_RANGE[0] - 0.02)]
     P = P[in_zone(P[:, :2], 0.15)]
     if len(P) < 15:
@@ -384,6 +391,11 @@ def find_table_candidate(points, robot_xy=None):
         if ext.max() > 1.15:                      # не стол 70x70 (остатки стенки, кейс и т.п.)
             continue
         c = (xy.max(0) + xy.min(0)) / 2
+        # человек: ноги похожи на ножки стола, но над ними есть корпус выше 1.05 м
+        # (над столом выше коробки ~0.95 м ничего нет)
+        lo_, hi_ = xy.min(0) - 0.10, xy.max(0) + 0.10
+        if np.count_nonzero(np.all((high >= lo_) & (high <= hi_), axis=1)) >= 10:
+            continue
         if best is None or len(cells) > best[1]:
             best = (c, len(cells))
     return best

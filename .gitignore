@@ -4,3 +4,6 @@ MJMODEL.TXT
 MUJOCO_LOG.TXT
 build/
 *.egg-info/
+
+# секреты
+.gemini_key

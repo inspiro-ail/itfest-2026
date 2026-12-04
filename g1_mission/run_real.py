@@ -27,6 +27,11 @@ import numpy as np
 
 warnings.filterwarnings("ignore")
 
+# SDK лежит в репозитории (unitree_sdk2_python/) и не установлен в системный python
+_SDK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "unitree_sdk2_python")
+if os.path.isdir(_SDK) and _SDK not in sys.path:
+    sys.path.insert(0, _SDK)
+
 from . import config as C  # noqa: E402
 from .arm_ik import ArmKinematics  # noqa: E402
 from .mission import Mission  # noqa: E402
@@ -51,7 +56,7 @@ def cam_test(url, log, start_evt, quit_evt):
     """Без движения и без подключения к моторам: по ENTER — снимок с камеры робота,
     OpenCV и Gemini, координаты коробки относительно робота (стоящего прямо)."""
     from .vision import CamToBase, fetch_frame, gemini_boxes, locate, opencv_box, save_annotated
-    c2b = CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF))
+    c2b = CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF), rpy=C.REAL_CAM_RPY)
     i = 0
     while not quit_evt.is_set():
         log("ENTER — снимок, q — выход")
@@ -153,20 +158,28 @@ def arms_test(robot, kin, log, box_z, start_evt, quit_evt):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--iface", default=None, help="IP адаптера в сети робота (192.168.123.222) или имя интерфейса")
+    ap.add_argument("--iface", default="enp1s0", help="IP адаптера в сети робота (192.168.123.222) или имя интерфейса")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true", help="не двигаться: проверка лидара и поиска коробки")
     ap.add_argument("--arms-test", action="store_true",
                     help="робот стоит; руки по ENTER проходят фазы захвата (коробку держит человек)")
     ap.add_argument("--box-z", type=float, default=0.86, help="для --arms-test: высота центра коробки, м")
     ap.add_argument("--vision", action="store_true", help="камера робота + OpenCV + Gemini для поиска коробки")
+    ap.add_argument("--camera-only", action="store_true",
+                    help="без лидара: облако точек из глубины камеры (включает --vision)")
+    ap.add_argument("--reloc", action="store_true", help="поправлять позу совмещением лидара с картой старта (ICP)")
+    ap.add_argument("--grasp-only", action="store_true",
+                    help="подойти с опущенными руками, взять коробку, приподнять, поставить обратно (без переноски)")
     ap.add_argument("--goto-only", action="store_true", help="дойти до коробки и встать ровно перед ней, без захвата")
     ap.add_argument("--cam-test", action="store_true", help="проверка камеры без движения (робот не нужен)")
     ap.add_argument("--cam-url", default=None, help=f"адрес cam_server.py (по умолчанию {C.CAM_URL})")
     a = ap.parse_args()
     log = Logger()
-    C.VISION = a.vision
+    C.VISION = a.vision or a.camera_only
+    C.SENSOR = "camera" if a.camera_only else "lidar"
+    C.RELOCALIZE = a.reloc
     C.STOP_IN_FRONT = a.goto_only
+    C.GRASP_ONLY = a.grasp_only
     if a.cam_url:
         C.CAM_URL = a.cam_url
 
@@ -202,7 +215,7 @@ def main():
     if not info["lowstate"]:
         log("НЕТ rt/lowstate — проверьте сеть/интерфейс. Выход.")
         return
-    if not info["lidar"]:
+    if not info["lidar"] and C.SENSOR != "camera":
         log(f"НЕТ облака {C.LIDAR_TOPIC} — без лидара коробку не найти. Выход.")
         return
     if not info["odom"]:
@@ -216,11 +229,19 @@ def main():
         from .vision import CamToBase, VisionLocator, fetch_frame
         vision = VisionLocator(lambda: fetch_frame(C.CAM_URL, timeout=2.0),
                                CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF), robot.waist_state,
-                                         robot.tilt, robot.pelvis_height),
+                                         robot.tilt, robot.pelvis_height, rpy=C.REAL_CAM_RPY),
                                lambda: cur["m"].pose() if cur["m"] is not None else robot.odom(),
                                log=log, threaded=True)
         log(f"камера: {C.CAM_URL}, OpenCV {'вкл' if C.VISION_OPENCV else 'выкл'}, Gemini {C.GEMINI_MODEL} "
             f"раз в {C.GEMINI_PERIOD:.0f} с")
+    cam_cloud = None
+    if C.SENSOR == "camera":
+        from .vision import CamToBase, CameraCloud, fetch_frame
+        cam_cloud = CameraCloud(lambda: fetch_frame(C.CAM_URL, timeout=2.0),
+                                CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF), robot.waist_state,
+                                          robot.tilt, robot.pelvis_height, rpy=C.REAL_CAM_RPY),
+                                robot.now, threaded=True, log=log)
+        log("режим: БЕЗ ЛИДАРА — стол и коробка по глубине камеры")
     if C.STOP_IN_FRONT:
         log("режим: дойти до коробки и встать перед ней (без захвата)")
 
@@ -253,6 +274,7 @@ def main():
         for run in range(1, a.runs + 1):
             m = Mission(robot, log=log, kin=kin)
             m.vision = vision
+            m.sensor = cam_cloud
             cur["m"] = m
             log(f"===== ЗАЕЗД {run}/{a.runs}: робот в исходной позиции? ENTER — СТАРТ, q — выход =====")
             start_evt.clear()
@@ -266,7 +288,7 @@ def main():
                     d = m.det
                     st = (f"коробка ({d.box[0]:+.2f},{d.box[1]:+.2f}, z={d.box[2]:.2f}), стол z={d.table_z:.2f}, "
                           f"видна {m.det_count} раз" if d is not None else "стол с коробкой НЕ найден")
-                    log(f"[ожидание] лидар {'откалиброван' if robot.calibrated else 'калибруется'}; {st}")
+                    log(f"[ожидание] {('камера ' + ('откалибрована' if cam_cloud.calibrated else 'калибруется')) if cam_cloud else ('лидар ' + ('откалиброван' if robot.calibrated else 'калибруется'))}; {st}")
                     if a.dry_run and robot.calibrated:
                         snap_i += 1
                         if snap_i % 3 == 1:

@@ -152,10 +152,10 @@ class CamToBase:
     что у лидара в real_robot.to_base: камера -> torso_link -> таз -> горизонт по IMU."""
 
     def __init__(self, kin, waist_fn=lambda: np.zeros(3), tilt_fn=lambda: (0.0, 0.0),
-                 height_fn=lambda: C.PELVIS_HEIGHT):
+                 height_fn=lambda: C.PELVIS_HEIGHT, rpy=None):
         self.kin = kin             # отдельный экземпляр ArmKinematics (не из главного потока)
         self.waist_fn, self.tilt_fn, self.height_fn = waist_fn, tilt_fn, height_fn
-        self.R_cam = rot_rpy(*C.CAM_RPY)
+        self.R_cam = rot_rpy(*(rpy or C.CAM_RPY))
         self.t_cam = np.array(C.CAM_XYZ, float)
 
     def transform(self):
