@@ -167,12 +167,22 @@ def main():
     ap.add_argument("--arms-test", action="store_true", help="руки по шагам, без ходьбы")
     ap.add_argument("--no-view", action="store_true", help="без окна с камерой")
     ap.add_argument("--sim", action="store_true", help="симуляция MuJoCo вместо робота и камеры")
+    ap.add_argument("--arms", choices=["t", "front"], default=None,
+                    help="как руки идут к коробке: t — в стороны буквой Т, front — вперёд над краем стола "
+                         "(по умолчанию ARMS_STYLE из config.py)")
     ap.add_argument("--scenario", type=int, default=0, help="--sim: расстановка из g1_mission (0..)")
     ap.add_argument("--seed", type=int, default=None, help="--sim: случайная расстановка с этим номером")
     ap.add_argument("--speed", type=float, default=1.0, help="--sim: скорость (1 — реальное время, 0 — макс.)")
+    ap.add_argument("--table", type=float, nargs="+", default=None, metavar="X Y [YAW]",
+                    help="--sim: стол в (X вперёд, Y влево) м от старта, поворот YAW град")
+    ap.add_argument("--box", type=float, nargs=2, default=None, metavar="DX DY",
+                    help="--sim: коробка смещена от центра стола (по умолчанию -0.15 0 — ближе к роботу)")
     a = ap.parse_args()
     C.CAM_URL = a.cam_url
+    if a.arms is not None:
+        C.ARMS_STYLE = "T" if a.arms == "t" else "front"
     log = Logger()
+    log(f"руки к коробке: {'буквой Т, сверху по бокам' if C.ARMS_STYLE != 'front' else 'вперёд, над краем стола'}")
 
     if a.sim:
         import sim

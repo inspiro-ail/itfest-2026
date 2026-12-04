@@ -4,6 +4,8 @@
     python run.py --sim                      # окно MuJoCo + окно камеры, сценарий 0
     python run.py --sim --scenario 2         # другая расстановка стола (0..N из g1_mission)
     python run.py --sim --seed 5             # случайная расстановка: стол в зоне, коробка где угодно
+    python run.py --sim --table 1.5 0.3 20   # свой стол: x вперёд, y влево (м), поворот (град)
+    python run.py --sim --table 1.5 0 --box -0.2 0.1   # и коробка: смещение от центра стола (м)
     python run.py --sim --speed 2            # быстрее реального времени (0 — как можно быстрее)
     python run.py --sim --no-view            # без окон, только лог
 
@@ -39,6 +41,7 @@ if C.ROOT not in sys.path:
 
 CAM_W, CAM_H, CAM_FPS = 640, 480, 15
 TABLE_RGBA = [0.16, 0.16, 0.18, 1.0]      # тёмная столешница, как на площадке
+WALL_RGBA = [0.95, 0.95, 0.95, 1.0]       # белые стенки
 PERSON_DELAY = 1.5                        # с, человек берёт коробку не сразу
 PERSON_PULL = 0.10                        # м, на сколько тянет коробку к себе
 PERSON_K, PERSON_C = 300.0, 25.0          # Н/м, Н·с/м — "рука" человека
@@ -114,6 +117,10 @@ class SimG1:
         with self.lock:
             return self.sim.arm_state()
 
+    def waist_state(self):
+        with self.lock:
+            return self.sim.waist_state()
+
     def pose(self):
         with self.lock:
             return self.sim.odom()
@@ -132,12 +139,13 @@ class SimG1:
     def stop(self):
         self.cmd[:] = 0.0
 
-    def arms_to(self, q, T):
+    def arms_to(self, q, T, waist=None):
         now = self.clock.monotonic()
+        w = np.zeros(3) if waist is None else np.asarray(waist, float)
         with self.lock:
             if self.traj is None:
-                self.traj = ArmTraj(self.sim.arm_state())
-            self.traj.go(now, q, T)
+                self.traj = ArmTraj(np.concatenate([self.sim.arm_state(), np.zeros(3)]))
+            self.traj.go(now, np.concatenate([q, w]), T)
             self.arm_on = True
 
     def arms_done(self):
@@ -169,11 +177,14 @@ class SimG1:
         if self.arm_w <= 0.0 and not self.arm_on:
             self.traj = None
             self.sim.set_arms(None)
+            self.sim.waist_target[:] = 0.0
             return
-        q = self.traj.at(now) if self.traj is not None else self.sim.arm_state()
+        qw = self.traj.at(now) if self.traj is not None else np.concatenate([self.sim.arm_state(), np.zeros(3)])
+        q, wst = qw[:14], qw[14:]
         w = self.arm_w
-        tau = self.kin.gravity(q) * C.GRAVITY_COMP
+        tau = self.kin.gravity(q, wst) * C.GRAVITY_COMP
         self.sim.set_arms(w * q + (1 - w) * ARMS_HOME, w * tau + (1 - w) * self.kin.gravity(ARMS_HOME))
+        self.sim.waist_target[:] = w * wst
 
 
 class SimGrabber:
@@ -215,6 +226,8 @@ class World:
             for g in spec.geoms:
                 if g.parent.name.startswith("table") and abs(g.rgba[0] - 0.55) < 1e-3:
                     g.rgba = TABLE_RGBA
+                elif g.name.startswith("wall_"):
+                    g.rgba = WALL_RGBA
             return spec
 
         SR.build_scene = build_scene
@@ -317,6 +330,13 @@ def mission_thread(robot, grabber, viewer, a, log, state, calibrate, describe):
 
 def pick_scene(a):
     from g1_mission import run_sim as RS
+    if a.table is not None:
+        x, y, yaw = (list(a.table) + [0.0])[:3]
+        dx, dy = a.box if a.box is not None else (-0.15, 0.0)
+        scn = dict(RS.SCENARIOS[0], table_pos=(x, y), table_yaw=math.radians(yaw),
+                   box_offset=(dx, dy), box_yaw=0.0)
+        return scn, (f"стол в ({x:.2f}, {y:+.2f}) м, повёрнут на {yaw:+.0f}°, "
+                     f"коробка смещена на ({dx:+.2f}, {dy:+.2f}) м от центра стола")
     if a.seed is not None:
         scn = RS.random_scene(a.seed, n_tables=1, anywhere=True)
         return scn, f"случайная расстановка {a.seed}"
