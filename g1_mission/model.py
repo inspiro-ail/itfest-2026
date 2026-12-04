@@ -43,7 +43,18 @@ def robot_spec(hand_collision=False):
     tb = spec.body("torso_link")
     # Livox MID-360 на голове (примерно: над torso_link ~0.42 м)
     tb.add_site(name="lidar", pos=[0.0, 0.0, 0.42], size=[0.02, 0.02, 0.02], group=5)
+    # RealSense D435 в голове (config.CAM_XYZ/CAM_RPY; у камеры MuJoCo взгляд по -z, верх по +y)
+    from . import config as C
+    from .vision import rot_rpy
+    R = rot_rpy(*C.CAM_RPY)
+    Rmj = np.column_stack([R @ [0, -1, 0], R @ [0, 0, 1], R @ [-1, 0, 0]])
+    q = np.zeros(4)
+    mujoco.mju_mat2Quat(q, Rmj.flatten())
+    tb.add_camera(name="head_cam", pos=list(C.CAM_XYZ), quat=list(q), fovy=SIM_CAM_FOVY)
     return spec
+
+
+SIM_CAM_FOVY = 42.0     # град, вертикальный угол обзора цветной камеры D435
 
 
 def joint_qpos_adr(m, names):

@@ -131,10 +131,29 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
             print(msg)
 
     m = Mission(robot, log=log, kin=kin)
+    next_vis = [0.0]
+    if C.SENSOR == "camera":
+        from .vision import CamToBase, CameraCloud
+        m.sensor = CameraCloud(lambda: robot.camera_frame(640, 480),
+                               CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF), robot.waist_state, robot.tilt),
+                               robot.now, threaded=False, log=log)
+    if C.VISION:
+        from .vision import CamToBase, VisionLocator
+        m.vision = VisionLocator(robot.camera_frame,
+                                 CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF), robot.waist_state,
+                                           robot.tilt, robot.pelvis_height),
+                                 m.pose, log=log, threaded=False)
+
+    def vision_tick():
+        # камера + Gemini (в симуляции синхронно: время модели стоит, пока ждём ответ)
+        if m.vision is not None and robot.now() >= next_vis[0] and not m.done:
+            next_vis[0] = robot.now() + C.VISION_PERIOD
+            m.vision.step(robot.now)
     box_at_handover = None
     robot_at_handover = np.full(3, np.nan)
     # ~1 с до старта: робот стоит, лидар уже видит площадку
     for _ in range(int(1.0 / C.CONTROL_DT)):
+        vision_tick()
         m.tick()
         robot.tick()
     m.start()
@@ -149,6 +168,7 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
 
     def step():
         nonlocal box_at_handover, min_wall, wall_touch
+        vision_tick()
         m.tick()
         robot.tick()
         min_wall = min(min_wall, _wall_dist(robot.true_pose(), scn.get("zone_shift", (0, 0, 0))))
@@ -170,7 +190,7 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
                 if robot.m.geom_bodyid[other] != 0 and bn != "box" and not wall_touch:
                     wall_touch = f"{bn} о {robot.m.geom(g1 if g1 in wall_ids else g2).name} ({m.state}, {robot.now() - m.t_start:.1f}с)"
         # где коробка в момент, когда робот разжимает руки
-        if m.state == "HANDOVER" and m.sub == 2 and box_at_handover is None:
+        if ((m.state == "HANDOVER" and m.sub == 2) or m.holding) and box_at_handover is None:
             box_at_handover = robot.box_pos()
             robot_at_handover[:] = robot.true_pose()
         return not m.done and not robot.fallen()
@@ -178,6 +198,10 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
     if headless:
         while step():
             pass
+        # робот держит коробку протянутой — проверяем, что она не выпадает
+        for _ in range(int(3.0 / C.CONTROL_DT)):
+            m.tick()
+            robot.tick()
     else:
         import mujoco.viewer
         robot.m.vis.quality.shadowsize = 0
@@ -192,11 +216,15 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
                     running = step()
                 v.sync()
                 time.sleep(0.005)
+            # после финиша: если держит коробку — стоит с ней, пока окно открыто
             t_end = time.perf_counter() + 3
-            while v.is_running() and time.perf_counter() < t_end:
-                robot.tick()
+            wall1, sim1 = time.perf_counter(), robot.now()
+            while v.is_running() and (m.holding or time.perf_counter() < t_end):
+                while robot.now() < sim1 + speed * (time.perf_counter() - wall1):
+                    m.tick()
+                    robot.tick()
                 v.sync()
-                time.sleep(0.02)
+                time.sleep(0.01)
 
     t_total = robot.now() - m.t_start
     ok = m.success and not robot.fallen()
@@ -209,6 +237,22 @@ def run(scn_idx, headless, seed=0, speed=1.0, verbose=True, kin=None, scn=None):
             and (person is None or np.linalg.norm(box_at_handover[:2] - person) < PERSON_REACH))
     inside = min_wall > 0.12 and not wall_touch and not table_hits
     held = held and inside
+    if m.holding:
+        b_end = robot.box_pos()
+        print(f"   через 3 с после передачи: коробка на высоте {b_end[2]:.2f} м, "
+              f"робот {np.round(robot.true_pose()[:2], 2)}")
+        held = held and b_end[2] > 0.5
+    if C.STOP_IN_FRONT:
+        # режим "дойти и остановиться": центр коробки прямо перед тазом
+        tp, b = robot.true_pose(), robot.box_pos()
+        c, s_ = math.cos(tp[2]), math.sin(tp[2])
+        rx = c * (b[0] - tp[0]) + s_ * (b[1] - tp[1])
+        ry = -s_ * (b[0] - tp[0]) + c * (b[1] - tp[1])
+        goal_x = C.GRASP_BOX_X + (m.plan["excess"] if m.plan else 0.0)
+        print(f"   перед коробкой: центр коробки {rx:.2f} м впереди, {ry:+.2f} м вбок "
+              f"(цель {goal_x:.2f}, 0)")
+        held = (abs(rx - goal_x) < 0.06 and abs(ry) < 0.06 and min_wall > 0.12
+                and not wall_touch and not table_hits)
     pts = 10 if (ok and held) else sum(1 for k in ("автономная ходьба", "обнаружение коробки",
                                                     "захват коробки", "возврат в исходную позицию с коробкой")
                                        if k in m.stages)
@@ -242,7 +286,13 @@ def main():
                     help="прогнать N расстановок --one без окна, сводка")
     ap.add_argument("--random-all", type=int, default=0, metavar="N",
                     help="прогнать N случайных расстановок без окна, сводка")
+    ap.add_argument("--vision", action="store_true", help="камера + Gemini (нужен ключ)")
+    ap.add_argument("--lidar", action="store_true", help="восприятие по лидару (по умолчанию — камера глубины)")
+    ap.add_argument("--goto-only", action="store_true", help="дойти до коробки и остановиться перед ней")
     a = ap.parse_args()
+    C.VISION = a.vision
+    C.SENSOR = "lidar" if a.lidar else "camera"
+    C.STOP_IN_FRONT = a.goto_only
     kin = ArmKinematics(wrist_dof=C.WRIST_DOF)
     one = lambda sd: random_scene(sd, n_tables=1, shift=a.shift, anywhere=True)
     if a.one_all:

@@ -20,7 +20,8 @@ import numpy as np
 
 from . import config as C
 from .arm_ik import ARMS_HOME, ArmKinematics
-from .perception import (Rect, ScanBuffer, detect, detect_people, door_y, fit_zone_walls,
+from .perception import (Detection, Rect, ScanBuffer, detect, detect_people, door_y, find_table_candidate, in_zone,
+                         fit_zone_walls,
                          from_zone, to_zone, zone_wall_dist)
 
 # зона из config (до уточнения по стенкам); каждый запуск миссии начинает с неё
@@ -150,6 +151,12 @@ def plan_path(start, goal, rects, clearance=C.TABLE_CLEARANCE, res=0.07):
     return _plan_path(start, goal, rects, clearance, res)
 
 
+def path_length(start, path):
+    """Длина ломаной start -> точки пути."""
+    pts = [np.asarray(start, float)[:2]] + [np.asarray(q, float)[:2] for q in path]
+    return float(sum(np.linalg.norm(b - a) for a, b in zip(pts[:-1], pts[1:])))
+
+
 def _plan_path(start, goal, rects, clearance=C.TABLE_CLEARANCE, res=0.07):
     """Путь start->goal в обход всех столов: A* по сетке + спрямление.
     Если коридор узкий — запас до столов постепенно уменьшается.
@@ -248,9 +255,14 @@ class Mission:
         self.r = robot
         self.log_fn = log
         self.kin = kin or ArmKinematics(wrist_dof=C.WRIST_DOF)
-        self.buf = ScanBuffer()
+        self.buf = ScanBuffer(C.CAM_SCAN_HORIZON if C.SENSOR == "camera" else C.SCAN_HORIZON)
+        self.sensor = None           # источник облака вместо лидара (vision.CameraCloud)
+        self.table_cand = None       # стол, найденный по ножкам (камера), (xy, число ячеек)
+        self._cand_t = -9.0
         self.det = None
         self.det_count = 0
+        self.vision = None           # VisionLocator (камера + Gemini), если включено
+        self._vis_warn_t = -9.0
         self.obstacles = []          # [[Rect, число ячеек], ...] все столы в зоне
         self.corr = np.zeros(3)      # поправка позы по карте старта
         self.unstuck_until = 0.0
@@ -284,6 +296,7 @@ class Mission:
         self.last_cmd = (0.0, 0.0, 0.0)
         self._seg_started = None
         self.hold = None
+        self.holding = False         # протянул коробку человеку и держит её
         self.hold_i = np.zeros(3)
         self._mv_prev = None
         self._turn_anchor = None
@@ -506,23 +519,60 @@ class Mission:
         return self.kin.palms(self.r.arm_state())
 
     # ---------- восприятие ----------
+    def drop_own_arms(self, P, r=C.SELF_ARM_R):
+        """Камера видит свои руки (когда они подняты — на высоте коробки): точки ближе r к
+        отрезкам рук убираем до буфера — иначе старые кадры рук остаются в мире «коробкой»."""
+        try:
+            segs = self.kin.arm_segments(self.r.arm_state(), self.r.waist_state())
+        except Exception:
+            return P
+        h = self.r.pelvis_height() if hasattr(self.r, "pelvis_height") else C.PELVIS_HEIGHT
+        keep = np.ones(len(P), bool)
+        for a, b in segs:
+            a = a + [0, 0, h]
+            b = b + [0, 0, h]
+            ab = b - a
+            t = np.clip((P - a) @ ab / max(ab @ ab, 1e-9), 0.0, 1.0)
+            keep &= np.linalg.norm(P - (a + t[:, None] * ab), axis=1) > r
+        return P[keep]
+
     def perceive(self):
-        L = self.r.lidar()
+        L = self.sensor() if self.sensor is not None else self.r.lidar()
         if L is None:
             return
         pts, stamp = L
         now = self.r.now()
-        if self.t_start is not None and now - self.last_reloc > 0.3 and self.state not in ("GRASP", "DONE"):
+        if (self.t_start is not None and now - self.last_reloc > 0.3 and self.state not in ("GRASP", "DONE")
+                and self.sensor is None):
             self.last_reloc = now
             self.relocalize(pts)
+        if self.sensor is not None and len(pts):
+            pts = self.drop_own_arms(pts)
         self.buf.add(stamp, pts, self.pose())
         if now - self.last_detect_t < 0.2:
             return
         self.last_detect_t = now
         excl = C.SELF_BOX_ARMS if self.arms_on else C.SELF_BOX
         obs = []
-        d = detect(self.buf.points(), self.pose(), exclude=excl, obstacles=obs)
+        pts_d = self.buf.points()
+        if (self.sensor is not None and self.det is not None and self.state in ("GOTO", "ALIGN")
+                and np.linalg.norm(self.det.box[:2] - self.pose()[:2]) < C.CAM_NEAR_DIST):
+            # вблизи — только свежие кадры: одометрия без привязки к стенкам плывёт,
+            # и старые кадры сдвигают коробку относительно робота
+            pts_d = self.buf.points(C.CAM_NEAR_HORIZON)
+        d = detect(pts_d, self.pose(), exclude=excl, obstacles=obs)
         self.remember_obstacles(obs)
+        d = self.fuse_vision(d, now)
+        if d is None and self.sensor is not None and now - self._cand_t > 0.5 and self.state in (
+                "WAIT", "SEARCH"):
+            # камера: стол издалека — по ножкам (столешница видна только вблизи)
+            self._cand_t = now
+            c = find_table_candidate(self.buf.points(), self.pose()[:2])
+            if c is not None and (self.table_cand is None or c[1] >= 0.7 * self.table_cand[1]
+                                  or np.linalg.norm(c[0] - self.table_cand[0]) < 0.5):
+                if self.table_cand is None:
+                    self.log(f"[камера] похоже на стол (ножки) в ({c[0][0]:+.2f},{c[0][1]:+.2f})")
+                self.table_cand = c
         if d is None:
             return
         if self.det is not None and np.linalg.norm(d.box[:2] - self.det.box[:2]) < 0.30:
@@ -532,6 +582,37 @@ class Mission:
         else:
             self.det_count = 1
         self.det = d
+
+    def fuse_vision(self, d, now):
+        """Камера+Gemini: лидарное обнаружение принимается, если оно там же, где коробку
+        видит камера; лидар не видит — идём на координаты от камеры (пока не подойдём
+        настолько, что лидар увидит стол)."""
+        if self.vision is None or self.state not in ("WAIT", "SEARCH", "GOTO", "ALIGN"):
+            return d
+        v = self.vision.latest()
+        if v is None or now - v["t"] > C.VISION_MAX_AGE:
+            return d
+        if d is not None and np.linalg.norm(d.box[:2] - v["xy"]) > C.VISION_MATCH:
+            if now - self._vis_warn_t > 3.0:
+                self._vis_warn_t = now
+                self.log(f"лидар видит коробку в ({d.box[0]:+.2f},{d.box[1]:+.2f}), камера — в "
+                         f"({v['xy'][0]:+.2f},{v['xy'][1]:+.2f}): беру по камере")
+            d = None
+        if d is not None and not getattr(d, "from_vision", False) and v.get("how") == "opencv":
+            # вблизи камера с глубиной точна (2-4 см): усредняем с лидаром
+            d.box = d.box.copy()
+            d.box[:2] = 0.5 * d.box[:2] + 0.5 * v["xy"]
+        if d is None and self.state in ("WAIT", "SEARCH", "GOTO") and (
+                self.det is None or getattr(self.det, "from_vision", False)):
+            p = self.pose()
+            a = math.atan2(v["xy"][1] - p[1], v["xy"][0] - p[0])
+            z = v["z"]
+            d = Detection(box=np.array([v["xy"][0], v["xy"][1], z]), box_yaw=a, box_size=(0.24, 0.24),
+                          box_top=z + C.BOX_SIZE[2] / 2, table_z=z - C.BOX_SIZE[2] / 2,
+                          table=Rect(v["xy"][0], v["xy"][1], C.TABLE_SIZE[0], C.TABLE_SIZE[1], a),
+                          n_table=0, n_box=0)
+            d.from_vision = True
+        return d
 
     def remember_obstacles(self, obs):
         """Память столов/препятствий: каждый храним по самому полному виду
@@ -569,6 +650,16 @@ class Mission:
         лицом против n. Возвращает (боковой сдвиг точки стояния, остаточное перекрытие, м)."""
         tvec = np.array([-n[1], n[0]])
         inset = C.TABLE_LEG_INSET
+        if C.STOP_IN_FRONT:
+            # "ровно перед коробкой": вбок не сдвигаемся, ножки стола — только в штраф
+            legs0 = Rect(rect.cx, rect.cy, max(rect.w - 2 * inset, 0.0), max(rect.h - 2 * inset, 0.0), rect.yaw).corners()
+            over = 0.0
+            for L in legs0:
+                dd = L - sp
+                fwd, lat = float(np.dot(dd, -n)), float(np.dot(dd, tvec))
+                if -0.15 < fwd < 0.45:
+                    over = max(over, 0.12 - abs(lat))
+            return 0.0, over
         legs = Rect(rect.cx, rect.cy, max(rect.w - 2 * inset, 0.0), max(rect.h - 2 * inset, 0.0), rect.yaw).corners()
         shift = 0.0
         for _ in range(2):
@@ -599,7 +690,12 @@ class Mission:
         rect = self.target_table(det)
         others = [r for r in self.obstacle_rects()
                   if rect_dist(r, c) > 0.10 and math.hypot(r.cx - rect.cx, r.cy - rect.cy) > 0.3]
-        here = self.pose()[:2]
+        pose = self.pose()
+        here = pose[:2]
+        rects_all = self.obstacle_rects()
+        back = self.turn_spot()
+        if back is None:
+            back = np.asarray(C.PERSON_HINT if C.PERSON_HINT is not None else (0.0, 0.0), float)
         best = None
         # кандидаты: 4 грани коробки; плюс перпендикуляры к краям стола, если коробка
         # повёрнута относительно стола (иначе подход по диагонали — к углу и ножке)
@@ -620,10 +716,22 @@ class Mission:
                 if abs(dpos) > 1e-6:
                     t = ((lim if dpos > 0 else -lim) - p) / dpos
                     t_edge = min(t_edge, max(t, 0.0))
-            stand = max(C.GRASP_BOX_X, t_edge + C.STAND_EDGE_MIN)
+            stand = max(C.GRASP_BOX_X, t_edge + (C.STOP_EDGE_MIN if C.STOP_IN_FRONT else C.STAND_EDGE_MIN))
             excess = stand - C.GRASP_BOX_X
             sp = c + n * stand
-            cost = excess * 10 + 0.15 * float(np.linalg.norm(sp - here))
+            cost = excess * 10
+            # оптимальный путь: время всей дороги — туда в обход столов (A*), повороты,
+            # и обратно с коробкой до точки разворота
+            pp0 = c + n * (stand + C.PRE_STANDOFF)
+            if C.APPROACH_PATH_COST:
+                l_go = path_length(here, plan_path(here, pp0, rects_all, C.TABLE_CLEARANCE)) + C.PRE_STANDOFF
+                l_back = path_length(sp, plan_path(sp + n * 0.3, back, rects_all, C.TABLE_CLEARANCE)) + 0.3
+                yaw_s = math.atan2(-n[1], -n[0])
+                turn = abs(wrap(math.atan2(pp0[1] - here[1], pp0[0] - here[0]) - pose[2])) +                     abs(wrap(yaw_s - math.atan2(pp0[1] - here[1], pp0[0] - here[0])))
+                t_est = l_go / C.WALK_SPEED + l_back / C.CARRY_SPEED + turn / C.TURN_RATE
+                cost += C.APPROACH_TIME_W * t_est
+            else:
+                cost += 0.15 * float(np.linalg.norm(sp - here))
             # ножка стола у колен — сдвигаемся вбок; если не помогает — штраф
             lsh, lover = self.leg_shift(rect, sp, n)
             cost += 2.0 * abs(lsh) + 50.0 * lover
@@ -694,7 +802,11 @@ class Mission:
         e = to_local(p, self._turn_anchor[0])
         vx = float(np.clip(C.HOLD_KP * e[0], -0.3, 0.3)) if abs(e[0]) > 0.03 else 0.0
         vy = float(np.clip(C.HOLD_KP * e[1], -0.25, 0.25)) if abs(e[1]) > 0.03 else 0.0
-        self.move(vx, vy, wz)
+        self.move(vx, vy, float(np.clip(wz, -self.turn_rate(), self.turn_rate())))
+
+    def turn_rate(self):
+        """С коробкой в руках поворачиваем медленнее: на резком повороте она выскальзывает."""
+        return C.CARRY_TURN_RATE if self.state in ("RETURN", "FIND_PERSON", "GO_PERSON") else C.TURN_RATE
 
     def drive_to(self, goal, speed, tol, last=True):
         p = self.pose()
@@ -712,7 +824,7 @@ class Mission:
             k = max(1.0, C.MIN_VX * 0.8 / max(math.hypot(vx, vy), 1e-6))
             self.move(vx * k, vy * k, 0.0)
             return False
-        wz = float(np.clip(2.0 * bearing, -C.TURN_RATE, C.TURN_RATE))
+        wz = float(np.clip(2.0 * bearing, -self.turn_rate(), self.turn_rate()))
         if abs(bearing) > 0.6:
             self.turn_in_place(wz)
             return False
@@ -767,14 +879,15 @@ class Mission:
             self.move(0, 0, 0)
             return True
 
-        def sat(v, k, lim, tol):
+        def sat(v, k, lim, tol, vmin):
             u = float(np.clip(k * v, -lim, lim))
-            if abs(v) > tol and abs(u) < C.MIN_VX * 0.6:
-                u = math.copysign(C.MIN_VX * 0.6, v)
+            if abs(v) > tol and abs(u) < vmin:
+                u = math.copysign(vmin, v)
             return u if abs(v) > tol * 0.5 else 0.0
 
-        vx = sat(e[0], kx, vx_max, tol_xy)
-        vy = sat(e[1], 1.2, 0.25, tol_xy)
+        # вперёд-назад медленнее MIN_VX робот не шагает (стоит в 10-15 см от цели)
+        vx = sat(e[0], kx, vx_max, tol_xy, C.MIN_VX)
+        vy = sat(e[1], 1.2, 0.25, tol_xy, C.MIN_VX * 0.6)
         wz = float(np.clip(2.0 * eyaw, -0.6, 0.6)) if abs(eyaw) > tol_yaw * 0.5 else 0.0
         self.move(vx, vy, wz)
         return False
@@ -786,6 +899,8 @@ class Mission:
         zc = rel_box[2] - pelvis_h
         hw = width / 2
         zt = zc + C.GRASP_Z_UP  # чуть выше центра коробки: запястья не задевают столешницу
+        if getattr(self, "_drag", 0.0) > 0:
+            zt = zc + C.DRAG_Z_UP   # подтягиваем за середину по высоте — иначе коробка опрокидывается
         carry_x, carry_z = C.CARRY_POS
         offer_x, offer_z = C.OFFER_POS
         y_open = hw + C.OPEN_MARGIN
@@ -795,13 +910,16 @@ class Mission:
             "open": (bx, by, y_open, zt),
             "squeeze": (bx, by, y_sq, zt),
             "lift": (bx - 0.02, by, y_sq, zt + C.LIFT),
+            # подтянуть по столу (не отрывая) и отпустить
+            "drag": (bx - getattr(self, "_drag", 0.0), by, y_sq, zt + 0.005),
+            "release2": (bx - getattr(self, "_drag", 0.0) - 0.02, by, y_open, zt + 0.01),
             "carry": (carry_x, 0.0, y_sq, carry_z),
             "offer": (offer_x, 0.0, y_sq, offer_z),
             "release": (offer_x, 0.0, hw + 0.08, offer_z),
         }
         out = {}
         q = None
-        for name in ("ready", "open", "squeeze", "lift", "carry", "offer", "release"):
+        for name in ("ready", "open", "squeeze", "lift", "drag", "release2", "carry", "offer", "release"):
             x, yc, yo, z = P[name]
             tl, tr = [x, yc + yo, z], [x, yc - yo, z]
             q, err = self.kin.ik(tl, tr, q_init=q)
@@ -869,9 +987,17 @@ class Mission:
         self.move(0, 0, 0)
 
     def _done(self, st):
+        if getattr(self, "holding", False):
+            if self.hold is None:
+                self.start_hold()
+            self.hold_position()      # стоим на месте с коробкой в руках
+            return
         self.move(0, 0, 0)
 
     def _search(self, st):
+        if self.sensor is not None and not (self.det is not None and self.det_count >= 2):
+            self._search_cam(st)
+            return
         if self.det is not None and self.det_count >= 2:
             self.stage("обнаружение коробки")
             self.plan = self.plan_approach(self.det)
@@ -890,6 +1016,91 @@ class Mission:
         else:
             self.state_t = self.r.now()
 
+    def _search_cam(self, st):
+        """Поиск камерой: 0 — поворот на месте, пока не увидим стол (по ножкам) или не
+        обернёмся; 1-2 — к точке в TABLE_VIEW_DIST от стола, лицом к нему; 3 — осмотр
+        столешницы поворотами ±35°; не нашли коробку — снова осмотр с текущего места."""
+        p = self.pose()
+        if self.sub == 0:
+            # поворот вправо (зона почти вся справа от старта), считаем пройденный угол
+            if st < C.CONTROL_DT * 1.5 or getattr(self, "_scan_prev", None) is None:
+                self._scan_prev, self._scan_turned = p[2], 0.0
+            self._scan_turned += abs(wrap(p[2] - self._scan_prev))
+            self._scan_prev = p[2]
+            if self.table_cand is not None and st > 1.0:
+                self.sub = 1
+                self._scan_prev = None
+            elif self._scan_turned < 2 * math.pi + 0.3 and st < 40.0:
+                self.turn_in_place(-C.CAM_SCAN_RATE)
+                return
+            else:
+                # стола не видно — к центру зоны и снова осмотр
+                c = from_zone(np.array([(C.ZONE_X[0] + C.ZONE_X[1]) / 2, (C.ZONE_Y[0] + C.ZONE_Y[1]) / 2]))
+                self._scan_prev = None
+                if np.linalg.norm(c - p[:2]) < 0.4:
+                    self.state_t = self.r.now()
+                    return
+                self.log("стол не виден — иду к центру зоны осмотреться")
+                self.path = plan_path(p[:2], c, self.obstacle_rects(), C.TABLE_CLEARANCE)
+                self.view_target = None
+                self.sub = 2
+                return
+        if self.sub == 1:
+            tc = self.table_cand[0]
+            d = tc - p[:2]
+            dist = float(np.linalg.norm(d))
+            # повторный осмотр — с другой стороны стола (обходим его по кругу)
+            k = getattr(self, "_view_k", 0)
+            base = math.atan2(-d[1], -d[0])
+            r = min(C.TABLE_VIEW_DIST, dist)
+            v = None
+            for da in [0.0, 0.9, -0.9, 1.8, -1.8][k % 5:] + [0.0, 0.9, -0.9, 1.8, -1.8][:k % 5]:
+                q = tc + r * np.array([math.cos(base + da), math.sin(base + da)])
+                if in_zone(q[None], C.ZONE_MARGIN)[0]:
+                    v = q
+                    break
+            v = clamp_zone(tc - d / max(dist, 1e-6) * r) if v is None else v
+            self.view_target = tc
+            self.path = plan_path(p[:2], v, self.obstacle_rects(), C.TABLE_CLEARANCE)
+            self.log(f"иду к столу: точка осмотра ({v[0]:+.2f},{v[1]:+.2f})")
+            self.sub = 2
+            self.sub_t = self.r.now()
+            return
+        if self.sub == 2:
+            # по пути уточняем положение стола
+            if self.view_target is not None and self.table_cand is not None and \
+                    np.linalg.norm(self.table_cand[0] - self.view_target) > C.TABLE_REPLAN and \
+                    self.r.now() - self.sub_t > 1.0:
+                self.sub = 1
+                return
+            if not self.follow_path(C.WALK_SPEED * 0.7, 0.15):
+                return
+            self.move(0, 0, 0)
+            self.sub = 3
+            self.sub_t = self.r.now()
+            return
+        if self.sub == 3:
+            # при осмотре оценка стола заметно уточнилась — один раз переходим в новую точку
+            if (self.view_target is not None and self.table_cand is not None and self.r.now() - self.sub_t > 1.0
+                    and np.linalg.norm(self.table_cand[0] - self.view_target) > C.TABLE_REPLAN
+                    and not getattr(self, "_view_moved", False)):
+                self._view_moved = True
+                self.sub = 1
+                return
+            tgt = self.view_target if self.view_target is not None else p[:2] + np.array([math.cos(p[2]), math.sin(p[2])])
+            base = math.atan2(tgt[1] - p[1], tgt[0] - p[0])
+            t = self.r.now() - self.sub_t
+            # лицом к столу, потом медленно вправо-влево
+            a = base + (0.0 if t < 2.0 else math.radians(35) * math.sin((t - 2.0) * 0.8))
+            e = wrap(a - p[2])
+            self.turn_in_place(float(np.clip(1.5 * e, -C.CAM_SCAN_RATE, C.CAM_SCAN_RATE)))
+            if t > 10.0:
+                self._view_moved = False
+                self.log("у стола коробка не найдена — осматриваю стол с другой стороны")
+                self._view_k = getattr(self, "_view_k", 0) + 1
+                self.table_cand = None
+                self.set_state("SEARCH")
+
     def _goto(self, st):
         # переплан раз в секунду по свежему обнаружению (пока коробка далеко)
         p = self.pose()
@@ -901,7 +1112,7 @@ class Mission:
         dist_pre = np.linalg.norm(self.plan["pre"][:2] - p[:2])
         # заранее поднимаем руки в "готовность", чтобы не терять время у стола, но не
         # во время разворота (вытянутые руки заметают стенки/стол)
-        if (dist_pre < 0.9 and not self.arms_on
+        if (dist_pre < 0.9 and not self.arms_on and not C.STOP_IN_FRONT and self.sensor is None
                 and abs(wrap(self.plan["pre"][2] - p[2])) < math.radians(20)):
             self.grasp = None
             pelvis_h = self.r.pelvis_height() or C.PELVIS_HEIGHT
@@ -913,16 +1124,22 @@ class Mission:
             self.buf.clear()
             self.set_state("ALIGN")
 
+    def raise_ready(self):
+        """Руки в «готовность» перед коробкой."""
+        pelvis_h = self.r.pelvis_height() or C.PELVIS_HEIGHT
+        rel = np.r_[C.GRASP_BOX_X, 0.0, self.plan["box"][2]]
+        self.grasp = None
+        self.arms(self.grasp_targets(rel, self.plan["width"], pelvis_h)["ready"][0], 1.2)
+
     def _align(self, st):
         # фаза 0: довернуться лицом к коробке в точке подготовки
         if self.sub == 0:
             if not self.align_to(self.plan["pre"], 0.08, math.radians(6)) and st < 6.0:
                 return
-            if not self.arms_on:
-                pelvis_h = self.r.pelvis_height() or C.PELVIS_HEIGHT
-                rel = np.r_[C.GRASP_BOX_X, 0.0, self.plan["box"][2]]
-                self.grasp = None
-                self.arms(self.grasp_targets(rel, self.plan["width"], pelvis_h)["ready"][0], 1.2)
+            # камера: руки поднимаем только после замера коробки — поднятые руки
+            # закрывают ближний край коробки, и она кажется дальше
+            if not self.arms_on and not C.STOP_IN_FRONT and self.sensor is None:
+                self.raise_ready()
             self.move(0, 0, 0)
             self.buf.clear()
             self.det = None
@@ -953,6 +1170,8 @@ class Mission:
             self.log(f"коробка ({self.det.box[0]:+.2f},{self.det.box[1]:+.2f},{self.det.box[2]:.2f}) "
                      f"ширина {self.plan['width']:.2f}, стол z={self.det.table_z:.2f}, "
                      f"недотяг {self.plan['excess']:.2f} м")
+            if not self.arms_on and not C.STOP_IN_FRONT:
+                self.raise_ready()
             self.sub = 1
             self.sub_t = self.r.now()
         # фаза 1: подшагиваем к точке захвата
@@ -966,7 +1185,7 @@ class Mission:
             # к столу — медленно: ноги не успевают затормозить, и робот проскакивает
             # точку захвата (колени задевают стол)
             ok = self.align_to(self.plan["stand"], kx=0.8, vx_max=0.2)
-            if ok or self.r.now() - self.sub_t > 8.0:
+            if ok or self.r.now() - self.sub_t > (15.0 if C.STOP_IN_FRONT else 8.0):
                 self.move(0, 0, 0)
                 self.sub = 2
                 self.sub_t = self.r.now()
@@ -984,6 +1203,13 @@ class Mission:
                 self.path = plan_path(p[:2], self.plan["pre"][:2], self.obstacle_rects(),
                                       C.TABLE_CLEARANCE + self.extra_clear)
                 self.set_state("GOTO")
+                return
+            if C.STOP_IN_FRONT:
+                self.stage("остановка перед коробкой")
+                self.log(f"СТОЮ ПЕРЕД КОРОБКОЙ: центр коробки {rel[0]:.2f} м впереди таза, "
+                         f"смещение вбок {rel[1]:+.2f} м")
+                self.r.say("box in front")
+                self.finish(True)
                 return
             self.grasp = self.grasp_targets(rel3, self.plan["width"], pelvis_h)
             self.reach_lean = 0.0
@@ -1003,6 +1229,19 @@ class Mission:
         k = C.GRASP_SLOW         # медленнее руки — меньше раскачки корпуса и подшагивания к столу
         seq = [("ready", 0.5 * k), ("open", 0.8 * k), ("squeeze", 0.7 * k), ("check", 0.3),
                ("lift", 0.6 * k), ("carry", 0.9 * k), ("check2", 0.2)]
+        if self.sub == 0 and self._seg_started is None and st < C.CONTROL_DT * 1.5:
+            # коробка далеко от края стола — руки до центра не достают, ладони ловят
+            # только ближние углы, и при переноске она выскальзывает. Тогда сначала
+            # подтягиваем её по столу к себе, отпускаем и берём заново за середину.
+            rel0 = to_local(self.pose(), self.plan["box"][:2])
+            over = float(rel0[0]) - C.GRASP_BOX_X
+            self._drag = float(min(over, C.DRAG_MAX)) if (C.DRAG_REGRIP and over > C.DRAG_MIN) else 0.0
+            self._drag_seq = self._drag > 0
+            if self._drag > 0:
+                self.log(f"коробка далеко ({rel0[0]:.2f} м) — подтяну по столу на {self._drag:.2f} м и перехвачу")
+        if getattr(self, "_drag_seq", False):
+            seq = seq[:4] + [("drag", 1.6 * k), ("release2", 0.6 * k), ("open", 0.8 * k),
+                             ("squeeze", 0.7 * k), ("check", 0.3)] + seq[4:]
         if self.sub >= len(seq):
             self.stage("захват коробки")
             self.set_state("BACKOFF")
@@ -1035,6 +1274,8 @@ class Mission:
                 self.arms(self.arm_goal(name), T)
         # наклон корпуса растёт, пока руки выносятся вперёд — подправляем цель рук на ходу
         pose_name = {"check": "squeeze", "check2": "carry"}.get(name, name)
+        if name in ("drag", "release2") and name not in g:
+            pose_name = name
         now = self.r.now()
         if now - getattr(self, "_retarget_t", -1.0) > 0.2 and self.traj is not None:
             self._retarget_t = now
@@ -1046,6 +1287,24 @@ class Mission:
                 self.grasp = self.grasp_targets(np.r_[rel, self.plan["box"][2]], w, pelvis_h)
             self.traj.q1 = self.traj.q1 + 0.4 * (self.arm_goal(pose_name) - self.traj.q1)
         if now - self._seg_t < T:
+            return
+        if name == "drag":
+            self._drag_moved = float(self._palm_x0 - np.mean([q[0] for q in self.palms_measured()]))
+        if name == "release2":
+            # коробка ближе на столько, на сколько реально сдвинулись ладони
+            p = self.pose()
+            moved = float(np.clip(getattr(self, "_drag_moved", 0.0), 0.0, self._drag))
+            self.log(f"подтянул коробку на {moved:.2f} м")
+            self.plan["box"][:2] -= moved * np.array([math.cos(p[2]), math.sin(p[2])])
+            self._drag = 0.0
+            rel = to_local(p, self.plan["box"][:2])
+            pelvis_h = self.r.pelvis_height() or C.PELVIS_HEIGHT
+            self.grasp = self.grasp_targets(np.r_[rel, self.plan["box"][2]], w, pelvis_h)
+            self.sub += 1
+            return
+        if name == "check" and getattr(self, "_drag_seq", False) and self.sub == 3:
+            self._palm_x0 = float(np.mean([q[0] for q in self.palms_measured()]))
+            self.sub += 1            # первая проверка перед подтягиванием — без повтора
             return
         if name in ("check", "check2"):
             cl = self.hand_closure(w)
@@ -1189,6 +1448,9 @@ class Mission:
         внутри стенок (человек за стенкой — встаём у стенки) и не вплотную к столам.
         Из подходящих точек — ближайшая к человеку, при равенстве — к роботу."""
         p = self.pose()
+        if C.HANDOVER_AT_START:
+            # встаём туда, откуда стартовали, лицом к человеку
+            return np.array([0.0, 0.0, math.atan2(person[1], person[0])])
         if door_y() is not None and C.PERSON_HINT is not None and to_zone(person)[0] < C.ZONE_X[0] + 0.3:
             return self.door_handover_goal(person)
         rects = self.obstacle_rects()
@@ -1304,6 +1566,21 @@ class Mission:
         self.move(float(np.clip(v[0], -0.4, max_fwd)), float(np.clip(v[1], -0.3, 0.3)),
                   float(np.clip(v[2], -0.5, 0.5)))
 
+    def offer_pose(self):
+        """Протянуть коробку вперёд, к человеку, но не упереться в него: передняя грань
+        коробки не ближе HANDOVER_GAP к корпусу человека."""
+        if self.person is None:
+            return "offer"
+        q0, _, (tl, tr) = self.grasp["offer"]
+        dist = float(np.linalg.norm(self.person - self.pose()[:2]))
+        half = self.plan["width"] / 2 if self.plan else C.BOX_SIZE[0] / 2
+        x = float(np.clip(dist - C.PERSON_TORSO - half - C.HANDOVER_GAP, C.CARRY_POS[0], C.OFFER_POS[0]))
+        tl, tr = [x, tl[1], tl[2]], [x, tr[1], tr[2]]
+        q, err = self.kin.ik(tl, tr, q_init=q0)
+        self.grasp["offer_near"] = (q, err, (tl, tr))
+        self.log(f"протягиваю коробку: центр {x:.2f} м перед тазом, до человека {dist:.2f} м")
+        return "offer_near"
+
     def _handover(self, st):
         g = self.grasp
         if self.sub == 0:
@@ -1311,9 +1588,19 @@ class Mission:
         if self.sub < 3:
             self.hold_position()
         if self.sub == 0:
-            self.arms(self.arm_goal("offer"), 0.7)
+            self.arms(self.arm_goal(self.offer_pose()), 0.9)
             self.r.say("Please take the box")
             self.sub = 1
+            return
+        if self.sub == 1 and not C.HANDOVER_RELEASE:
+            # протягиваем и держим: руки не разжимаем никогда
+            if st < 0.9 + C.HANDOVER_MIN:
+                return
+            self.holding = True
+            self.log("протянул коробку человеку — стою на месте и держу её")
+            self.stage("передача коробки")
+            self.finish(True)
+            self.log("МИССИЯ ВЫПОЛНЕНА")
             return
         if self.sub == 1:
             if st < 0.7 + C.HANDOVER_MIN:

@@ -260,6 +260,28 @@ class SimRobot:
     def say(self, text):
         pass
 
+    def camera_frame(self, w=640, h=480):
+        """Кадр с камеры в голове (как cam_server.py на роботе): JPEG + глубина + K."""
+        import cv2
+        from .model import SIM_CAM_FOVY
+        from .vision import Frame
+        if not hasattr(self, "_rends"):
+            self._rends = {}
+        if (w, h) not in self._rends:
+            rd = mujoco.Renderer(self.m, h, w)
+            rd.enable_depth_rendering()
+            self._rends[(w, h)] = (mujoco.Renderer(self.m, h, w), rd)
+        rc, rd = self._rends[(w, h)]
+        cam = self.m.camera("head_cam").id
+        rc.update_scene(self.d, camera=cam)
+        rgb = rc.render()
+        rd.update_scene(self.d, camera=cam)
+        depth = rd.render().astype(np.float32)
+        depth[depth > 8.0] = 0.0
+        ok, jpg = cv2.imencode(".jpg", rgb[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 85])
+        f = (h / 2) / math.tan(math.radians(SIM_CAM_FOVY) / 2)
+        return Frame(jpg.tobytes(), w, h, depth, np.array([f, f, w / 2, h / 2]), self.d.time)
+
     def fallen(self):
         return self.d.qpos[2] < 0.5
 

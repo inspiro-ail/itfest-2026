@@ -59,6 +59,18 @@ class ArmKinematics:
         return (self.d.site_xpos[self.site["left"]].copy(),
                 self.d.site_xpos[self.site["right"]].copy())
 
+    def arm_segments(self, q14, waist=None):
+        """Отрезки рук (плечо-локоть-запястье-ладонь) обеих сторон в системе таза —
+        чтобы выбросить свои руки из облака камеры."""
+        self._set(q14, waist)
+        segs = []
+        for s in ("left", "right"):
+            pts = [self.d.xpos[self.m.body(f"{s}_{n}").id].copy()
+                   for n in ("shoulder_pitch_link", "elbow_link", "wrist_roll_link")]
+            pts.append(self.d.site_xpos[self.site[s]].copy())
+            segs += list(zip(pts[:-1], pts[1:]))
+        return segs
+
     def body_pose(self, name, waist=None):
         """Поза тела (pos, R) в системе таза при данных углах талии."""
         self._set(self.q, waist)

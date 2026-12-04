@@ -292,6 +292,18 @@ def detect(points, robot_pose, exclude=C.SELF_BOX, debug=False, obstacles=None):
             continue
         # центр: если видна только часть грани, достраиваем до известного размера
         center = np.array([r.cx, r.cy])
+        if C.SENSOR == "camera":
+            # камера смотрит вниз: дальнюю часть верхней грани срезает край кадра —
+            # достраиваем от видимого ближнего края на половину коробки вглубь
+            dv = center - np.asarray(robot_xy, float)
+            dv /= max(np.linalg.norm(dv), 1e-6)
+            along = (topP - np.asarray(robot_xy, float)) @ dv
+            nv = np.array([-dv[1], dv[0]])
+            lat = (topP - np.asarray(robot_xy, float)) @ nv
+            near = float(np.percentile(along, 3))
+            if float(np.percentile(along, 97)) - near < C.BOX_SIZE[0] - 0.03:
+                center = (np.asarray(robot_xy, float) + (near + C.BOX_SIZE[0] / 2) * dv
+                          + float((np.percentile(lat, 5) + np.percentile(lat, 95)) / 2) * nv)
         txy = np.c_[x0 + (table_cells[:, 0] + 0.5) * res, y0 + (table_cells[:, 1] + 0.5) * res]
         table = min_area_rect(np.vstack([txy, bxy]))
         box_h = top - table_z
@@ -329,13 +341,52 @@ class ScanBuffer:
         self.items.append((stamp, P))
         self.items = [it for it in self.items if stamp - it[0] <= self.horizon]
 
-    def points(self):
+    def points(self, horizon=None):
+        """Все точки буфера; horizon — только за последние horizon секунд."""
         if not self.items:
             return None
-        return np.vstack([p for _, p in self.items])
+        if horizon is None:
+            return np.vstack([p for _, p in self.items])
+        t1 = self.items[-1][0]
+        return np.vstack([p for t, p in self.items if t1 - t <= horizon])
 
     def span(self):
         return self.items[-1][0] - self.items[0][0] if self.items else 0.0
+
+
+def find_table_candidate(points, robot_xy=None):
+    """Стол издалека — по ножкам: камера видит пол до ~2.5 м, но столешницу только с ~1 м.
+    Точки внутри зоны ниже столешницы (0.08..TABLE_Z_RANGE[0]) кластеризуются с радиусом
+    ~0.35 м (ножки одного стола сливаются). Возвращает (центр xy, число ячеек) самого
+    крупного кластера размером со стол, или None."""
+    if points is None or len(points) < 20:
+        return None
+    P = points[(points[:, 2] > 0.08) & (points[:, 2] < C.TABLE_Z_RANGE[0] - 0.02)]
+    P = P[in_zone(P[:, :2], 0.15)]
+    if len(P) < 15:
+        return None
+    res = 0.05
+    x0, y0 = P[:, 0].min(), P[:, 1].min()
+    ix = ((P[:, 0] - x0) / res).astype(int)
+    iy = ((P[:, 1] - y0) / res).astype(int)
+    cnt = np.zeros((ix.max() + 1, iy.max() + 1), int)
+    np.add.at(cnt, (ix, iy), 1)
+    occ = cnt >= 2
+    lab, n = ndimage.label(ndimage.binary_dilation(occ, iterations=7))
+    lab[~occ] = 0
+    best = None
+    for k in range(1, n + 1):
+        cells = np.argwhere(lab == k)
+        if len(cells) < 3:
+            continue
+        xy = np.c_[x0 + (cells[:, 0] + 0.5) * res, y0 + (cells[:, 1] + 0.5) * res]
+        ext = xy.max(0) - xy.min(0)
+        if ext.max() > 1.15:                      # не стол 70x70 (остатки стенки, кейс и т.п.)
+            continue
+        c = (xy.max(0) + xy.min(0)) / 2
+        if best is None or len(cells) > best[1]:
+            best = (c, len(cells))
+    return best
 
 
 @dataclass

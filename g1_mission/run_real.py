@@ -2,6 +2,8 @@
 
     python -m g1_mission.run_real --iface 192.168.123.222            # зачётные заезды
     python -m g1_mission.run_real --iface 192.168.123.222 --dry-run  # только восприятие, робот не двигается
+    python -m g1_mission.run_real --cam-test                         # камера + OpenCV + Gemini, без робота
+    python -m g1_mission.run_real --iface 192.168.123.222 --vision --goto-only   # найти коробку и встать перед ней
 
 Перед запуском:
   1. Робот НА СТРАХОВОЧНОМ КРАНЕ (иначе штраф -100 баллов).
@@ -43,6 +45,43 @@ class Logger:
         print(line, flush=True)
         self.f.write(line + "\n")
         self.f.flush()
+
+
+def cam_test(url, log, start_evt, quit_evt):
+    """Без движения и без подключения к моторам: по ENTER — снимок с камеры робота,
+    OpenCV и Gemini, координаты коробки относительно робота (стоящего прямо)."""
+    from .vision import CamToBase, fetch_frame, gemini_boxes, locate, opencv_box, save_annotated
+    c2b = CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF))
+    i = 0
+    while not quit_evt.is_set():
+        log("ENTER — снимок, q — выход")
+        start_evt.clear()
+        while not start_evt.is_set() and not quit_evt.is_set():
+            time.sleep(0.05)
+        if quit_evt.is_set():
+            return
+        i += 1
+        try:
+            f = fetch_frame(url)
+        except Exception as e:
+            log(f"нет кадра с {url or C.CAM_URL}: {e} (запущен cam_server.py на роботе?)")
+            continue
+        cv = opencv_box(f, c2b)
+        log("OpenCV: " + (f"коробка впереди {cv[0][0]:.2f} м, влево {cv[0][1]:+.2f} м" if cv else "коробки нет"))
+        t0 = time.time()
+        try:
+            bx = gemini_boxes(f.jpg)
+            g = locate(f, bx, c2b)
+            log(f"Gemini ({time.time() - t0:.1f} с): рамки {bx}; " +
+                (f"коробка впереди {g[0][0]:.2f} м, влево {g[0][1]:+.2f} м, высота {g[0][2]:.2f} м ({g[2]})"
+                 if g else "коробки нет"))
+        except Exception as e:
+            g = None
+            log(f"Gemini: {str(e).splitlines()[0][:200]}")
+        path = os.path.join(LOG_DIR, f"camtest_{i:02d}.jpg")
+        res = cv or g
+        save_annotated(f, res[1] if res else None, "opencv" if cv else ("gemini" if g else "no box"), path)
+        log(f"снимок: {path} — сверьте расстояние рулеткой (от центра робота до центра коробки)")
 
 
 def save_snapshot(points, det, pose, path):
@@ -120,8 +159,30 @@ def main():
     ap.add_argument("--arms-test", action="store_true",
                     help="робот стоит; руки по ENTER проходят фазы захвата (коробку держит человек)")
     ap.add_argument("--box-z", type=float, default=0.86, help="для --arms-test: высота центра коробки, м")
+    ap.add_argument("--vision", action="store_true", help="камера робота + OpenCV + Gemini для поиска коробки")
+    ap.add_argument("--goto-only", action="store_true", help="дойти до коробки и встать ровно перед ней, без захвата")
+    ap.add_argument("--cam-test", action="store_true", help="проверка камеры без движения (робот не нужен)")
+    ap.add_argument("--cam-url", default=None, help=f"адрес cam_server.py (по умолчанию {C.CAM_URL})")
     a = ap.parse_args()
     log = Logger()
+    C.VISION = a.vision
+    C.STOP_IN_FRONT = a.goto_only
+    if a.cam_url:
+        C.CAM_URL = a.cam_url
+
+    if a.cam_test:
+        start_evt, quit_evt = threading.Event(), threading.Event()
+
+        def kb():
+            while not quit_evt.is_set():
+                s_ = sys.stdin.readline()
+                if not s_ or s_.strip().lower() in ("q", "quit", "exit"):
+                    quit_evt.set()
+                else:
+                    start_evt.set()
+        threading.Thread(target=kb, daemon=True).start()
+        cam_test(a.cam_url, log, start_evt, quit_evt)
+        return
 
     print("=" * 70)
     print("  PHYSICAL AI CHAMPIONSHIP — Unitree G1, автономная миссия")
@@ -149,6 +210,19 @@ def main():
     if a.dry_run:
         robot.move = lambda *args: None
         robot.set_arms = lambda *args, **kw: None
+    cur = {"m": None}
+    vision = None
+    if C.VISION:
+        from .vision import CamToBase, VisionLocator, fetch_frame
+        vision = VisionLocator(lambda: fetch_frame(C.CAM_URL, timeout=2.0),
+                               CamToBase(ArmKinematics(wrist_dof=C.WRIST_DOF), robot.waist_state,
+                                         robot.tilt, robot.pelvis_height),
+                               lambda: cur["m"].pose() if cur["m"] is not None else robot.odom(),
+                               log=log, threaded=True)
+        log(f"камера: {C.CAM_URL}, OpenCV {'вкл' if C.VISION_OPENCV else 'выкл'}, Gemini {C.GEMINI_MODEL} "
+            f"раз в {C.GEMINI_PERIOD:.0f} с")
+    if C.STOP_IN_FRONT:
+        log("режим: дойти до коробки и встать перед ней (без захвата)")
 
     start_evt = threading.Event()
     quit_evt = threading.Event()
@@ -178,6 +252,8 @@ def main():
     try:
         for run in range(1, a.runs + 1):
             m = Mission(robot, log=log, kin=kin)
+            m.vision = vision
+            cur["m"] = m
             log(f"===== ЗАЕЗД {run}/{a.runs}: робот в исходной позиции? ENTER — СТАРТ, q — выход =====")
             start_evt.clear()
             last_print = 0.0
@@ -208,6 +284,20 @@ def main():
                 m.tick()
                 robot.tick()
             log(f"ЗАЕЗД {run}: {'УСПЕХ' if m.success else 'НЕ ЗАВЕРШЁН'}; этапы: {m.stages}")
+            if m.holding:
+                # протянул коробку и держит — руки не разжимаем, стоим на месте,
+                # пока оператор не решит (ENTER — разжать руки, q — выход)
+                log("ДЕРЖУ КОРОБКУ. ENTER — разжать руки, q — выход (руки плавно опустятся — заберите коробку заранее)")
+                start_evt.clear()
+                while not start_evt.is_set() and not quit_evt.is_set():
+                    m.tick()
+                    robot.tick()
+                if quit_evt.is_set():
+                    break
+                m.arms(m.arm_goal("release"), 0.6)
+                for _ in range(int(1.0 / C.CONTROL_DT)):
+                    m.tick()
+                    robot.tick()
             robot.move(0, 0, 0)
             robot.set_arms(None)
             for _ in range(int(1.5 / C.CONTROL_DT)):
