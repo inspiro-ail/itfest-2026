@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 import config as C
-from arms import ARMS_HOME
+from arms import ARMS_HOME, ARMS_T
 from camera import detect_box
 
 
@@ -39,6 +39,7 @@ class Mission:
         self.turned = 0.0
         self.prev_yaw = None
         self.grasp = None
+        self.arms_up = False                 # руки подняты вперёд (готовность к захвату)
         self.retries = 0
         self.align_steps = 0
         self.sub = 0
@@ -124,6 +125,8 @@ class Mission:
 
     def finish(self, ok, why=""):
         self.r.stop()
+        if self.arms_up and not self.holding:
+            self.arms_down()
         self.done, self.success = True, ok
         self.log(f"[{self.elapsed():6.1f}s] {'УСПЕХ' if ok else 'НЕУДАЧА'}{': ' + why if why else ''}")
         self.state = "DONE" if ok else "FAIL"
@@ -188,9 +191,20 @@ class Mission:
         b = self.to_base(self.box_w)
         dist = b[0] - (C.STAND_X + C.STAND_LEAD)
         head = math.atan2(b[1], max(b[0], 0.05))
-        edge_x = self.edge_x if self.edge_x == self.edge_x else b[0] - C.TABLE_EDGE_GUESS
+        # край стола дальше коробки — это не ближний край (ошибка оценки): не верим ему
+        edge_x = self.edge_x if self.edge_x == self.edge_x and self.edge_x < b[0] else b[0] - C.TABLE_EDGE_GUESS
         edge_room = edge_x - (C.EDGE_MIN + C.STAND_LEAD)
-        if dist <= 0.0 or edge_room <= 0.0 or (math.hypot(*b) < C.STAND_X + 0.15 and abs(head) < 0.4):
+        if self.sub == 0:
+            self.prog_x, self.prog_t, self.sub = b[0], time.monotonic(), 1
+        if b[0] < self.prog_x - 0.03:
+            self.prog_x, self.prog_t = b[0], time.monotonic()
+        elif dist < 0.3 and time.monotonic() - self.prog_t > C.APPROACH_STALL:
+            self.r.stop()
+            self.log(f"  у коробки ({b[0]:.2f}/{b[1]:+.2f} м) не продвигаюсь {C.APPROACH_STALL:.0f} с — к доводке")
+            self.align_steps = 0
+            self.set_state("ALIGN")
+            return
+        if dist <= 0.0 or edge_room <= 0.0 or b[0] <= C.ARMS_UP_DIST or (math.hypot(*b) < C.STAND_X + 0.15 and abs(head) < 0.4):
             self.r.stop()
             why = "край стола" if edge_room <= 0.0 and dist > 0 else "у коробки"
             self.log(f"  стоп ({why}): коробка {b[0]:.2f}/{b[1]:+.2f} м, край стола {self.edge_x:.2f} м")
@@ -247,62 +261,113 @@ class Mission:
         гоняться ногами за сантиметрами не нужно: шаг G1 не меньше ~0.1 м."""
         if st < 0.6:
             self.r.stop()
+            if not self.arms_up:
+                self.arms_ready()
             return
         m = self.measure()
         if m is None:
             self.log("  у стола коробку не видно — отхожу и ищу снова")
+            self.arms_down()
             self.step(vx=-C.MIN_VX, secs=1.5)
             self.turned, self.prev_yaw = 0.0, None
             self.set_state("SEARCH")
             return
         xyz, yaw = m
-        err = self.reach_err(xyz)
-        yaw_ok = yaw is None or abs(yaw) <= C.STAND_TOL_YAW
+        g, err, wyaw, wpitch = self.plan_grasp(xyz)
+        face = None if yaw is None else wrap(yaw - wyaw)   # грань коробки относительно корпуса
+        yaw_ok = face is None or abs(face) <= C.STAND_TOL_YAW
         edge_x = self.edge_x
-        if edge_x != edge_x:
+        if edge_x != edge_x or edge_x >= xyz[0]:
             edge_x = xyz[0] - C.TABLE_EDGE_GUESS            # край не виден — осторожная оценка
             self.log(f"  край стола не виден — считаю его в {edge_x:.2f} м")
         edge_room = edge_x - C.EDGE_MIN
         self.log(f"  доводка {self.align_steps}: коробка x={xyz[0]:.2f} y={xyz[1]:+.2f} z={xyz[2]:.2f}, "
-                 f"поворот {'?' if yaw is None else f'{math.degrees(yaw):+.0f}°'}, край стола {self.edge_x:.2f}, "
+                 f"грань {'?' if face is None else f'{math.degrees(face):+.0f}°'}, край стола {self.edge_x:.2f}; "
+                 f"корпус: поворот {math.degrees(wyaw):+.0f}°, наклон {math.degrees(wpitch):.0f}°; "
                  f"руки не достают на {err * 100:.1f} см")
-        if err <= C.IK_MAX_ERR and (yaw_ok or self.align_steps >= 6):
-            self.grasp_box = xyz
+        # идеальную позу не ищем: сразу — если руки достают, после пары шагов — если почти достают
+        relaxed = self.align_steps >= C.ALIGN_TRY_STEPS
+        if err <= (C.IK_ACCEPT_ERR if relaxed else C.IK_MAX_ERR) and (yaw_ok or relaxed):
+            self.grasp_box, self.grasp = xyz, g
             self.set_state("GRASP")
             return
-        if self.align_steps >= 10:
+        if self.align_steps >= C.ALIGN_MAX_STEPS:
             self.finish(False, f"доводка не сошлась: коробка x={xyz[0]:.2f}, y={xyz[1]:+.2f}, "
                                f"руки не достают на {err * 100:.1f} см")
             return
         self.align_steps += 1
-        ex, ey = xyz[0] - C.STAND_X, xyz[1]
-        if not yaw_ok:
-            # повернуться к грани коробки (поворот сдвигает коробку вбок — поправим следующим шагом)
-            self.step(wz=math.copysign(0.3, yaw), secs=min(abs(yaw) / 0.3, 2.0))
-        elif abs(ey) > 0.05 and abs(ey) >= abs(ex):
-            self.step(vy=math.copysign(C.MIN_VX, ey), secs=self.pulse(ey, C.MIN_VX))
-        elif ex > 0:
-            if edge_room <= 0.01:
-                self.finish(False, f"коробка вне досягаемости рук: центр в {xyz[0]:.2f} м, ближе к столу не "
-                                   f"подойти (край {self.edge_x:.2f} м)")
-                return
-            self.step(vx=C.MIN_VX, secs=self.pulse(min(ex, edge_room + C.STEP_OVERSHOOT), C.MIN_VX))
+        ang = math.atan2(xyz[1], xyz[0])
+        if abs(ang) > C.WAIST_YAW_MAX:
+            # корпусом не довернуться — повернуться ногами
+            self.log(f"  коробка сбоку ({math.degrees(ang):+.0f}°) — поворот ногами")
+            self.step(wz=math.copysign(0.3, ang), secs=float(np.clip(abs(ang) / 0.3, C.MIN_PULSE, 2.0)))
+            return
+        if not yaw_ok and err <= C.IK_ACCEPT_ERR:
+            # руки достают, но грань коробки повёрнута к корпусу — довернуться ногами
+            self.log(f"  грань коробки повёрнута на {math.degrees(face):+.0f}° — поворот ногами")
+            self.step(wz=math.copysign(0.3, face), secs=float(np.clip(abs(face) / 0.3, C.MIN_PULSE, 2.0)))
+            return
+        # руки не достают даже с поворотом и наклоном корпуса: шаг к коробке (не дальше края стола)
+        r = math.hypot(xyz[0], xyz[1])
+        if r < C.STAND_X - 0.06:
+            self.log(f"  коробка слишком близко ({r:.2f} м) — шаг назад")
+            self.step(vx=-C.MIN_VX, secs=self.pulse(C.STAND_X - r, C.MIN_VX))
+            return
+        go = min(r - C.STAND_X, max(edge_room, 0.0) + C.STEP_OVERSHOOT)
+        if go <= C.STEP_OVERSHOOT:
+            self.finish(False, f"коробка вне досягаемости рук: центр в {xyz[0]:.2f} м, ближе к столу не "
+                               f"подойти (край {self.edge_x:.2f} м), руки не достают на {err * 100:.1f} см")
+            return
+        self.log(f"  шаг к коробке: {go:.2f} м")
+        self.step(vx=C.MIN_VX * math.cos(ang), vy=C.MIN_VX * math.sin(ang), secs=self.pulse(go, C.MIN_VX))
+
+    def plan_grasp(self, xyz):
+        """Захват без шагов: корпус поворачивается к коробке (талия) и, если руки не достают,
+        наклоняется вперёд — сначала как можно меньше. Возвращает (позы, ошибка IK, поворот, наклон)."""
+        wyaw = float(np.clip(math.atan2(xyz[1], xyz[0]), -C.WAIST_YAW_MAX, C.WAIST_YAW_MAX))
+        best = None
+        for wp in np.linspace(0.0, C.WAIST_PITCH_MAX, 4) if C.WAIST_PITCH_MAX > 0 else [0.0]:
+            g = self.kin.grasp_poses(xyz, self.geo.pelvis_h, wyaw, float(wp))
+            e = max(g[k][1] for k in ("open", "squeeze", "lift"))
+            if best is None or e < best[1] - 0.005:
+                best = (g, e, wyaw, float(wp))
+            if e <= C.IK_MAX_ERR:
+                break
+        return best
+
+    def arms_ready(self):
+        """Руки наготове, корпус прямо (камера смотрит как при калибровке). ARMS_STYLE:
+        "T"     — руки в стороны: выше столешницы и в стороне, стол не задевают; к коробке
+                  опускаются сверху по бокам;
+        "front" — руки вперёд над краем стола, шире коробки; к коробке — спереди."""
+        if C.ARMS_STYLE == "front":
+            z = self.box_z if self.box_z is not None else C.TABLE_H + C.BOX_SIZE[2] / 2
+            g = self.kin.grasp_poses(np.array([C.STAND_X, 0.0, z]), self.geo.pelvis_h)
+            self.r.arms_to(g["ready"][0], 1.5)
+            self.log("  руки вперёд — готов к захвату")
         else:
-            self.step(vx=-C.MIN_VX, secs=self.pulse(ex, C.MIN_VX))
+            self.r.arms_to(ARMS_T, 1.5)
+            self.log("  руки в стороны (Т) — готов к захвату")
+        self.arms_up = True
+
+    def arms_down(self):
+        self.r.arms_to(ARMS_HOME, 1.2)
+        time.sleep(1.3)
+        self.arms_up = False
 
     def closure(self):
         """0 — ладони упёрлись в стенки коробки, 1 — сомкнулись до цели (коробки между ними нет)."""
-        pl, pr = self.kin.palms(self.r.arm_state())
-        return (C.BOX_SIZE[0] - (pl[1] - pr[1])) / (2 * C.SQUEEZE)
+        pl, pr = self.kin.palms(self.r.arm_state(), self.r.waist_state())
+        return (C.BOX_SIZE[0] - float(np.linalg.norm(pl - pr))) / (2 * C.SQUEEZE)
 
     def _grasp(self, st):
         """Руки: над краем стола -> по бокам коробки -> сжать -> проверить хват -> поднять -> к телу."""
         self.r.stop()
         if self.sub == 0:
-            self.grasp = self.kin.grasp_poses(self.grasp_box, self.geo.pelvis_h)
+            # позы уже посчитаны при доводке (self.grasp: с поворотом/наклоном корпуса)
             errs = {k: round(v[1] * 100, 1) for k, v in self.grasp.items()}
             self.log(f"  захват: коробка {np.round(self.grasp_box, 2)}, таз {self.geo.pelvis_h:.2f} м; ошибки IK, см: {errs}")
-            if max(self.grasp[k][1] for k in ("open", "squeeze", "lift")) > C.IK_MAX_ERR:
+            if max(self.grasp[k][1] for k in ("open", "squeeze", "lift")) > C.IK_ACCEPT_ERR:
                 self.finish(False, "руки не достают коробку (ошибка IK) — проверьте STAND_X/EDGE_MIN")
                 return
             self.phase("ready", 1.5)
@@ -335,8 +400,8 @@ class Mission:
             self.phase("ready", 0.8)
             self.sub = 11
         elif self.sub == 11 and self.r.arms_done():
-            self.r.arms_to(ARMS_HOME, 1.2)                   # G1 плохо шагает с поднятыми руками
-            time.sleep(1.3)
+            self.arms_ready()                                # корпус прямо: камера снова смотрит как надо
+            time.sleep(1.6)
             if self.retries > 2:
                 self.finish(False, "не удалось взять коробку за 3 попытки")
                 return
@@ -344,7 +409,7 @@ class Mission:
             self.set_state("ALIGN")
 
     def phase(self, name, T):
-        self.r.arms_to(self.grasp[name][0], T)
+        self.r.arms_to(self.grasp[name][0], T, waist=self.grasp[name][2])
         self.sub += 1
         self.log(f"  руки: {name}")
 
@@ -394,8 +459,8 @@ class Mission:
     def pull(self):
         """Насколько ладони смещены от заданной позы рук (м): человек тянет коробку на себя."""
         q_goal = self.grasp["offer"][0]
-        gl, gr = self.kin.palms(q_goal)
-        ml, mr = self.kin.palms(self.r.arm_state())
+        gl, gr = self.kin.palms(q_goal, self.grasp["offer"][2])
+        ml, mr = self.kin.palms(self.r.arm_state(), self.r.waist_state())
         return float(max(np.linalg.norm(ml - gl), np.linalg.norm(mr - gr)))
 
     def _handover(self, st):

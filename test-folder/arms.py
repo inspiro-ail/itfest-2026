@@ -20,6 +20,8 @@ WAIST_MOTOR_IDX = [12, 13, 14]
 PALM_SITE = {"left": (0.115, -0.040, 0.010), "right": (0.115, 0.040, 0.010)}
 ARMS_HOME = np.array([0.25, 0.20, 0.0, 0.95, 0.0, 0.0, 0.0,      # руки опущены
                       0.25, -0.20, 0.0, 0.95, 0.0, 0.0, 0.0])
+ARMS_T = np.array([-0.3, 1.4, 0.0, 1.2, 0.0, 0.0, 0.0,           # руки в стороны (буква Т), чуть вперёд:
+                   -0.3, -1.4, 0.0, 1.2, 0.0, 0.0, 0.0])        # ладони ~0.2 м выше таза и выше стола
 ARMS_NOMINAL = np.array([-0.6, 0.25, 0.0, 0.8, 0.0, 0.0, 0.0,    # опорная поза IK: предплечья вперёд
                          -0.6, -0.25, 0.0, 0.8, 0.0, 0.0, 0.0])
 FINGER_TILT_MAX = math.radians(15)
@@ -57,8 +59,8 @@ class Kinematics:
         mujoco.mj_kinematics(self.m, self.d)
         mujoco.mj_comPos(self.m, self.d)
 
-    def palms(self, q14):
-        self._set(q14)
+    def palms(self, q14, waist=None):
+        self._set(q14, waist)
         return self.d.site_xpos[self.site["left"]].copy(), self.d.site_xpos[self.site["right"]].copy()
 
     def camera_in_pelvis(self, waist=None):
@@ -68,16 +70,17 @@ class Kinematics:
         tR, tp = self.d.xmat[b].reshape(3, 3).copy(), self.d.xpos[b].copy()
         return tR @ rot_rpy(*C.CAM_RPY), tR @ np.array(C.CAM_XYZ) + tp
 
-    def gravity(self, q14):
+    def gravity(self, q14, waist=None):
         """Моменты в суставах рук от их веса (Н·м) — подаются как tau, чтобы руки не провисали."""
         self.d.qpos[self.qadr] = q14
-        self.d.qpos[self.wadr] = 0.0
+        self.d.qpos[self.wadr] = 0.0 if waist is None else waist
         self.d.qvel[:] = 0
         mujoco.mj_forward(self.m, self.d)
         return self.d.qfrc_bias[self.vadr].copy()
 
-    def ik(self, target_l, target_r, q_init=None, rot_weight=0.25, iters=80):
-        """Ладони в точки target_l/target_r, ладонью внутрь (к коробке).
+    def ik(self, target_l, target_r, q_init=None, rot_weight=0.25, iters=80, waist=None, inward=(0.0, 1.0, 0.0)):
+        """Ладони в точки target_l/target_r, ладонью внутрь (к коробке; inward — ось "влево"
+        коробки в системе таза). waist — углы талии (yaw, roll, pitch), руки считаются с ними.
         Возвращает (q14, наибольшая ошибка положения, м)."""
         q = np.clip((ARMS_NOMINAL if q_init is None else np.asarray(q_init, float)).copy(), self.lo, self.hi)
         targets = {"left": np.asarray(target_l, float), "right": np.asarray(target_r, float)}
@@ -87,10 +90,10 @@ class Kinematics:
             cols = self.vadr[sl]
             sid = self.site[side]
             for _ in range(iters):
-                self._set(q)
+                self._set(q, waist)
                 ep = targets[side] - self.d.site_xpos[sid]
                 R = self.d.site_xmat[sid].reshape(3, 3)
-                er = np.cross(R[:, 1], [0, 1, 0])           # ладонь смотрит внутрь
+                er = np.cross(R[:, 1], inward)              # ладонь смотрит внутрь
                 fx, lim = R[:, 0], math.sin(FINGER_TILT_MAX)
                 if abs(fx[2]) > lim:                        # кисть не опускать пальцами вниз
                     t = np.array([fx[0], fx[1], np.clip(fx[2], -lim, lim)])
@@ -105,28 +108,45 @@ class Kinematics:
                 N = np.eye(7) - J.T @ np.linalg.solve(JJt, J)
                 dq += 0.05 * N @ (ARMS_NOMINAL[sl] - q[sl])
                 q[sl] = np.clip(q[sl] + np.clip(dq, -0.3, 0.3), self.lo[sl], self.hi[sl])
-            self._set(q)
+            self._set(q, waist)
             err_max = max(err_max, float(np.linalg.norm(targets[side] - self.d.site_xpos[sid])))
         return q, err_max
 
-    def grasp_poses(self, box, pelvis_h):
+    def grasp_poses(self, box, pelvis_h, waist_yaw=0.0, waist_pitch=0.0):
         """Позы рук для захвата коробки с центром box (система базы, z от пола).
-        Возвращает {фаза: (q14, ошибка IK)} в порядке выполнения."""
+        waist_yaw/waist_pitch — корпус повёрнут к коробке и наклонён вперёд (руки достают дальше
+        и вбок без шагов); ладони сжимают коробку поперёк направления корпуса.
+        Возвращает {фаза: (q14, ошибка IK, талия (yaw, roll, pitch))} в порядке выполнения.
+        Переноска, передача и отпускание — с прямым корпусом."""
         bx, by = float(box[0]), float(box[1])
+        wz = np.array([waist_yaw, 0.0, waist_pitch])
+        c, s = math.cos(waist_yaw), math.sin(waist_yaw)
         zc = float(box[2]) - pelvis_h                      # центр коробки относительно таза
         hw = C.BOX_SIZE[0] / 2
         zt = zc + C.GRASP_Z_UP
         y_open, y_sq = hw + C.OPEN_MARGIN, hw - C.SQUEEZE
         cx, cz = C.CARRY_POS
-        P = [("ready", (bx - 0.14, by, y_open + 0.03, zt + 0.06)),   # над краем стола, шире коробки
+        if C.ARMS_STYLE == "front":
+            ready = (bx - 0.14, by, y_open + 0.03, zt + 0.06)       # над краем стола, шире коробки
+        else:
+            ready = (bx, by, y_open + 0.12, zt + 0.10)              # по бокам коробки, шире и выше
+        P = [("ready", ready),
              ("open", (bx, by, y_open, zt)),                         # по бокам коробки
              ("squeeze", (bx, by, y_sq, zt)),                        # сжать
              ("lift", (bx - 0.02, by, y_sq, zt + C.LIFT)),           # приподнять
              ("carry", (cx, 0.0, y_sq, cz)),                         # прижать ближе к телу
              ("offer", (cx + C.OFFER_REACH, 0.0, y_sq, cz + 0.02)),  # протянуть человеку
              ("release", (cx + C.OFFER_REACH, 0.0, hw + 0.08, cz + 0.02))]   # разжать
+        reach = {"ready", "open", "squeeze", "lift"}           # у стола — корпус к коробке
         out, q = {}, None
         for name, (x, yc, yo, z) in P:
-            q, err = self.ik([x, yc + yo, z], [x, yc - yo, z], q_init=q)
-            out[name] = (q.copy(), err)
+            if name in reach:
+                dx = x - bx                                     # смещения от коробки — в осях корпуса
+                tl = [bx + c * dx - s * yo, yc + s * dx + c * yo, z]
+                tr = [bx + c * dx + s * yo, yc + s * dx - c * yo, z]
+                w, inward = wz, (-s, c, 0.0)
+            else:
+                tl, tr, w, inward = [x, yc + yo, z], [x, yc - yo, z], np.zeros(3), (0.0, 1.0, 0.0)
+            q, err = self.ik(tl, tr, q_init=q, waist=w, inward=inward)
+            out[name] = (q.copy(), err, w.copy())
         return out

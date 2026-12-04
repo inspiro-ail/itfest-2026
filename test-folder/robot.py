@@ -126,6 +126,12 @@ class Robot:
             return ARMS_HOME.copy()
         return np.array([self.low.motor_state[i].q for i in ARM_MOTOR_IDX], float)
 
+    def waist_state(self):
+        """Талия (yaw, roll, pitch), рад."""
+        if self.low is None:
+            return np.zeros(3)
+        return np.array([self.low.motor_state[i].q for i in WAIST_MOTOR_IDX], float)
+
     def pose(self):
         """(x, y, курс) — одометрия робота, если свежая, иначе счисление пути."""
         with self.lock:
@@ -174,13 +180,15 @@ class Robot:
             time.sleep(0.1)
 
     # ---------- руки ----------
-    def arms_to(self, q, T):
-        """Начать движение рук к q за T с (включает arm_sdk плавно)."""
+    def arms_to(self, q, T, waist=None):
+        """Начать движение рук к q (и талии к waist = (yaw, roll, pitch), по умолчанию прямо)
+        за T с (включает arm_sdk плавно)."""
         now = time.monotonic()
+        w = np.zeros(3) if waist is None else np.asarray(waist, float)
         with self.lock:
             if self.traj is None:
-                self.traj = ArmTraj(self.arm_state())
-            self.traj.go(now, q, T)
+                self.traj = ArmTraj(np.concatenate([self.arm_state(), np.zeros(3)]))
+            self.traj.go(now, np.concatenate([q, w]), T)
             self.arm_on = True
 
     def arms_done(self):
@@ -207,16 +215,17 @@ class Robot:
                 with self.lock:
                     self.traj = None
                 continue
-            q = traj.at(time.monotonic()) if traj is not None else self.arm_state()
-            tau = self.kin.gravity(q) * C.GRAVITY_COMP
+            qw = traj.at(time.monotonic()) if traj is not None else np.concatenate([self.arm_state(), np.zeros(3)])
+            q, wst = qw[:14], qw[14:]
+            tau = self.kin.gravity(q, wst) * C.GRAVITY_COMP
             cmd = self.arm_cmd
             cmd.motor_cmd[29].q = self.arm_w             # вес arm_sdk
             for k, i in enumerate(ARM_MOTOR_IDX):
                 mc = cmd.motor_cmd[i]
                 mc.q, mc.dq, mc.tau, mc.kp, mc.kd = float(q[k]), 0.0, float(tau[k]), float(self.kp[k]), float(self.kd[k])
-            for i in WAIST_MOTOR_IDX:                    # талия ровно (arm_sdk управляет и ею)
+            for k, i in enumerate(WAIST_MOTOR_IDX):      # талия (arm_sdk управляет и ею): прямо или к коробке
                 mc = cmd.motor_cmd[i]
-                mc.q, mc.dq, mc.tau, mc.kp, mc.kd = 0.0, 0.0, 0.0, C.WAIST_KP, C.WAIST_KD
+                mc.q, mc.dq, mc.tau, mc.kp, mc.kd = float(wst[k]), 0.0, 0.0, C.WAIST_KP, C.WAIST_KD
             cmd.crc = self.crc.Crc(cmd)
             self.arm_pub.Write(cmd)
 
