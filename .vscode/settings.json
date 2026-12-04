@@ -1,0 +1,9 @@
+{
+  "python.defaultInterpreterPath": "${env:USERPROFILE}\\.venvs\\unitree-g1\\Scripts\\python.exe",
+  "python.terminal.activateEnvironment": true,
+  "python.analysis.extraPaths": [
+    "./unitree_sdk2_python",
+    "./unitree_mujoco/simulate_python"
+  ],
+  "cmake.sourceDirectory": "C:/Users/ind.ivi.ddd/OneDrive/Desktop/physical-ai/unitree_mujoco/simulate"
+}

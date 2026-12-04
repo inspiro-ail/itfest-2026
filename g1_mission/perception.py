@@ -1,0 +1,347 @@
+"""Поиск стола и коробки на нём по облаку точек (лидар Livox MID-360 на голове G1).
+
+Вход: точки в системе старта (x вперёд от стартовой позиции, y влево, z вверх от пола).
+Идея: строим сетку высот (максимальная z в ячейке 3x3 см). Стол — связная область,
+у которой много ячеек на одной высоте (столешница), а над ней компактный "холм"
+высотой 14..30 см и размером 12..45 см — коробка. Люди, стены, стойки крана
+отсекаются: у них нет плоской горизонтальной поверхности с коробкой сверху,
+и они почти целиком выше стола.
+"""
+import math
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy import ndimage
+
+from . import config as C
+
+
+@dataclass
+class Rect:
+    cx: float
+    cy: float
+    w: float      # вдоль оси yaw
+    h: float      # поперёк
+    yaw: float
+
+    def corners(self):
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        out = []
+        for a, b in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
+            u, v = a * self.w / 2, b * self.h / 2
+            out.append((self.cx + c * u - s * v, self.cy + s * u + c * v))
+        return np.array(out)
+
+    def to_local(self, x, y):
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        dx, dy = x - self.cx, y - self.cy
+        return c * dx + s * dy, -s * dx + c * dy
+
+
+@dataclass
+class Detection:
+    box: np.ndarray          # центр коробки (x, y, z_центра) в системе старта
+    box_yaw: float           # ориентация коробки (по модулю 90°)
+    box_size: tuple          # размеры верхней грани (вдоль yaw, поперёк)
+    box_top: float
+    table_z: float
+    table: Rect
+    n_table: int
+    n_box: int
+    stamp: float = field(default_factory=time.time)
+
+
+def min_area_rect(xy):
+    """Прямоугольник минимальной площади (перебор углов 0..90°, шаг 1°)."""
+    if len(xy) < 3:
+        c = xy.mean(0) if len(xy) else np.zeros(2)
+        return Rect(c[0], c[1], 0.0, 0.0, 0.0)
+    best = None
+    for deg in range(0, 90):
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        u = xy[:, 0] * c + xy[:, 1] * s
+        v = -xy[:, 0] * s + xy[:, 1] * c
+        # 2..98 перцентили — устойчивость к выбросам
+        u0, u1 = np.percentile(u, [2, 98])
+        v0, v1 = np.percentile(v, [2, 98])
+        area = (u1 - u0) * (v1 - v0)
+        if best is None or area < best[0]:
+            best = (area, a, u0, u1, v0, v1)
+    _, a, u0, u1, v0, v1 = best
+    uc, vc = (u0 + u1) / 2, (v0 + v1) / 2
+    c, s = math.cos(a), math.sin(a)
+    return Rect(uc * c - vc * s, uc * s + vc * c, u1 - u0, v1 - v0, a)
+
+
+def to_zone(xy):
+    """Система старта -> система зоны (повёрнута на C.ZONE_YAW). xy: (2,) или Nx2."""
+    xy = np.asarray(xy, float)
+    c, s = math.cos(C.ZONE_YAW), math.sin(C.ZONE_YAW)
+    x, y = xy[..., 0], xy[..., 1]
+    return np.stack([c * x + s * y, -s * x + c * y], axis=-1)
+
+
+def from_zone(xy):
+    """Система зоны -> система старта."""
+    xy = np.asarray(xy, float)
+    c, s = math.cos(C.ZONE_YAW), math.sin(C.ZONE_YAW)
+    x, y = xy[..., 0], xy[..., 1]
+    return np.stack([c * x - s * y, s * x + c * y], axis=-1)
+
+
+def in_zone(xy, margin=0.05):
+    """Точки строго внутри стенок (margin — отступ внутрь от стенки)."""
+    z = to_zone(xy)
+    return ((z[:, 0] >= C.ZONE_X[0] + margin) & (z[:, 0] <= C.ZONE_X[1] - margin)
+            & (z[:, 1] >= C.ZONE_Y[0] + margin) & (z[:, 1] <= C.ZONE_Y[1] - margin))
+
+
+def fit_zone_walls(points, debug=False):
+    """Найти 4 низкие стенки зоны вокруг старта по облаку (система старта).
+    Перебираем поворот квадрата (-45..45°, шаг 0.5°); для каждого строим гистограммы
+    координат точек низко над полом по 4 сторонам — стенка даёт острый пик.
+    Возвращает (yaw, (x0, x1), (y0, y1)) — внутренние грани стенок в системе зоны,
+    или None, если стенки не найдены. Сторона, которую не видно, восстанавливается
+    по противоположной и номинальному размеру зоны."""
+    if points is None:
+        return None
+    P = points[(points[:, 2] > C.WALL_Z[0]) & (points[:, 2] < C.WALL_Z[1]), :2]
+    r = np.hypot(P[:, 0], P[:, 1])
+    P = P[(r > 0.9) & (r < 4.0)]
+    if len(P) < 60:
+        return None
+    P = np.unique(np.round(P / 0.02), axis=0) * 0.02     # равный вес по площади
+    bins = np.arange(0.6, 3.6, 0.03)
+    best = None
+    for deg in np.arange(-45, 45, 0.5):
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        u = c * P[:, 0] + s * P[:, 1]
+        v = -s * P[:, 0] + c * P[:, 1]
+        score, sides = 0, []
+        for q in (-u, u, -v, v):
+            h, _ = np.histogram(q, bins)
+            k = int(np.argmax(h))
+            score += h[k]
+            sides.append((h[k], bins[k]))
+        if best is None or score > best[0]:
+            best = (score, a, sides)
+    _, a, sides = best
+    c, s = math.cos(a), math.sin(a)
+    u = c * P[:, 0] + s * P[:, 1]
+    v = -s * P[:, 0] + c * P[:, 1]
+    edges = []
+    for (cnt, b0), q in zip(sides, (-u, u, -v, v)):
+        sel = (q > b0 - 0.03) & (q < b0 + 0.06)
+        # внутренняя грань стенки — ближний к роботу край пика
+        edges.append(float(np.percentile(q[sel], 15)) if cnt >= 12 else None)
+    nom_x = C.ZONE_X[1] - C.ZONE_X[0]
+    nom_y = C.ZONE_Y[1] - C.ZONE_Y[0]
+    xm, xp, ym, yp = edges
+    if xm is None and xp is None or ym is None and yp is None:
+        return None
+    xm = -xm if xm is not None else xp - nom_x
+    xp = xp if xp is not None else xm + nom_x
+    ym = -ym if ym is not None else yp - nom_y
+    yp = yp if yp is not None else ym + nom_y
+    lo, hi = C.WALL_SIZE_RANGE
+    if not (lo <= xp - xm <= hi and lo <= yp - ym <= hi):
+        return None
+    if debug:
+        print("стенки: точек на сторонах", [sd[0] for sd in sides], "поворот", math.degrees(a))
+    return a, (xm, xp), (ym, yp)
+
+
+def detect(points, robot_pose, exclude=C.SELF_BOX, debug=False, obstacles=None):
+    """points: Nx3 в системе старта; robot_pose = (x, y, yaw).
+    exclude = (x_min, x_max, |y|_max) — прямоугольник в системе робота, точки в нём
+    считаются самим роботом (корпус, руки, коробка в руках).
+    obstacles — если передан список, в него добавляются (Rect, число ячеек) всех
+    объектов в зоне (все столы, с коробкой и без) — для обхода при ходьбе.
+    Возвращает Detection (ближайший стол с коробкой) или None."""
+    if points is None or len(points) < 50:
+        return None
+    robot_xy = robot_pose[:2]
+    P = points[(points[:, 2] > 0.30) & (points[:, 2] < 1.8)]
+    P = P[in_zone(P[:, :2])]
+    c, s = math.cos(robot_pose[2]), math.sin(robot_pose[2])
+    dx, dy = P[:, 0] - robot_xy[0], P[:, 1] - robot_xy[1]
+    u, v = c * dx + s * dy, -s * dx + c * dy
+    P = P[~((u > exclude[0]) & (u < exclude[1]) & (np.abs(v) < exclude[2]))]
+    if len(P) < 30:
+        return None
+
+    res = C.GRID_RES
+    x0, y0 = P[:, 0].min(), P[:, 1].min()
+    ix = ((P[:, 0] - x0) / res).astype(int)
+    iy = ((P[:, 1] - y0) / res).astype(int)
+    H = np.full((ix.max() + 1, iy.max() + 1), -1.0)
+    np.maximum.at(H, (ix, iy), P[:, 2])
+    occ = H > 0
+    lab, n = ndimage.label(ndimage.binary_dilation(occ, iterations=2))
+    lab[~occ] = 0
+
+    cands = []
+    for k in range(1, n + 1):
+        cells = np.argwhere(lab == k)
+        if len(cells) < C.MIN_TABLE_CELLS:
+            continue
+        hs = H[cells[:, 0], cells[:, 1]]
+        if obstacles is not None:
+            cxy_all = np.c_[x0 + (cells[:, 0] + 0.5) * res, y0 + (cells[:, 1] + 0.5) * res]
+            obstacles.append((min_area_rect(cxy_all), len(cells)))
+        # высота столешницы: самая частая высота в диапазоне стола
+        tz_mask = (hs > C.TABLE_Z_RANGE[0]) & (hs < C.TABLE_Z_RANGE[1])
+        if tz_mask.sum() < C.MIN_TABLE_CELLS:
+            continue
+        hist, edges = np.histogram(hs[tz_mask], bins=np.arange(C.TABLE_Z_RANGE[0], C.TABLE_Z_RANGE[1] + 0.02, 0.02))
+        j = int(np.argmax(hist))
+        near = tz_mask & (np.abs(hs - (edges[j] + 0.01)) < 0.03)
+        table_z = float(np.median(hs[near]))
+        table_cells = cells[np.abs(hs - table_z) < 0.03]
+        if len(table_cells) < C.MIN_TABLE_CELLS:
+            continue
+        # всё, что сильно выше стола, — не наш случай (человек, стена, стойка)
+        tall = (hs > table_z + C.BOX_H_RANGE[1] + 0.08).sum()
+        if tall > 0.25 * len(cells):
+            if debug:
+                print(f"  comp {k}: отброшен (высокий объект {tall}/{len(cells)})")
+            continue
+        bm = (hs > table_z + C.BOX_H_RANGE[0]) & (hs < table_z + C.BOX_H_RANGE[1])
+        box_cells = cells[bm]
+        if len(box_cells) < C.MIN_BOX_CELLS:
+            if debug:
+                print(f"  comp {k}: стол z={table_z:.2f}, коробки нет")
+            continue
+        # самый крупный кластер ячеек коробки
+        B = np.zeros_like(occ)
+        B[box_cells[:, 0], box_cells[:, 1]] = True
+        bl, bn = ndimage.label(ndimage.binary_dilation(B, iterations=1))
+        bl[~B] = 0
+        sizes = ndimage.sum(B, bl, range(1, bn + 1))
+        kb = int(np.argmax(sizes)) + 1
+        box_cells = np.argwhere(bl == kb)
+        bxy = np.c_[x0 + (box_cells[:, 0] + 0.5) * res, y0 + (box_cells[:, 1] + 0.5) * res]
+        bh = H[box_cells[:, 0], box_cells[:, 1]]
+        top = float(np.percentile(bh, 80))
+        # точки верхней грани -> центр и ориентация
+        sel = (np.abs(P[:, 2] - top) < 0.035)
+        cxy = bxy.mean(0)
+        sel &= ((P[:, 0] - cxy[0]) ** 2 + (P[:, 1] - cxy[1]) ** 2) < 0.30 ** 2
+        topP = P[sel, :2]
+        if len(topP) < 8:
+            topP = bxy
+        r = min_area_rect(topP)
+        ext = max(r.w, r.h)
+        if not (0.08 < ext < 0.50):
+            if debug:
+                print(f"  comp {k}: объект на столе неподходящего размера {r.w:.2f}x{r.h:.2f}")
+            continue
+        # центр: если видна только часть грани, достраиваем до известного размера
+        center = np.array([r.cx, r.cy])
+        txy = np.c_[x0 + (table_cells[:, 0] + 0.5) * res, y0 + (table_cells[:, 1] + 0.5) * res]
+        table = min_area_rect(np.vstack([txy, bxy]))
+        box_h = top - table_z
+        cands.append(Detection(
+            box=np.array([center[0], center[1], table_z + box_h / 2]),
+            box_yaw=r.yaw, box_size=(r.w, r.h), box_top=top, table_z=table_z, table=table,
+            n_table=len(table_cells), n_box=len(box_cells)))
+        if debug:
+            print(f"  comp {k}: СТОЛ z={table_z:.2f} ({len(table_cells)} яч.), коробка "
+                  f"({center[0]:+.2f},{center[1]:+.2f}) h={box_h:.2f} {r.w:.2f}x{r.h:.2f}")
+    if not cands:
+        return None
+    # ближайший к роботу кандидат
+    return min(cands, key=lambda c: (c.box[0] - robot_xy[0]) ** 2 + (c.box[1] - robot_xy[1]) ** 2)
+
+
+class ScanBuffer:
+    """Накопление облаков за последние T секунд в системе старта
+    (MID-360 сканирует неповторяющимся узором: за 0.5-1 с покрытие плотнее)."""
+
+    def __init__(self, horizon=C.SCAN_HORIZON):
+        self.horizon = horizon
+        self.items = []
+
+    def clear(self):
+        self.items = []
+
+    def add(self, stamp, pts_base, pose):
+        x, y, yaw = pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        P = np.empty_like(pts_base)
+        P[:, 0] = x + c * pts_base[:, 0] - s * pts_base[:, 1]
+        P[:, 1] = y + s * pts_base[:, 0] + c * pts_base[:, 1]
+        P[:, 2] = pts_base[:, 2]
+        self.items.append((stamp, P))
+        self.items = [it for it in self.items if stamp - it[0] <= self.horizon]
+
+    def points(self):
+        if not self.items:
+            return None
+        return np.vstack([p for _, p in self.items])
+
+    def span(self):
+        return self.items[-1][0] - self.items[0][0] if self.items else 0.0
+
+
+@dataclass
+class Person:
+    xy: np.ndarray       # центр (x, y) в системе старта
+    top: float           # верхняя видимая точка, м
+    width: float         # размер пятна, м
+    n: int               # число точек
+
+
+def detect_people(points, center, radius, robot_pose=None, exclude=C.SELF_BOX_ARMS, debug=False):
+    """Люди рядом с точкой center (в радиусе radius), без учёта границ зоны —
+    член команды обычно стоит за линией старта.
+    Человек = компактный объект выше 1 м (торс/плечи/голова, верх > PERSON_MIN_TOP,
+    размер 0.15..0.8 м) с ногами под ним (точки ниже 0.6 м в радиусе 0.4 м).
+    Столы ниже 1 м, стойка крана — слишком тонкая.
+    Возвращает список Person, ближайшие к center первыми."""
+    if points is None or len(points) < 30:
+        return []
+    P = points[(points[:, 2] > 0.30) & (points[:, 2] < 2.2)]
+    d = np.hypot(P[:, 0] - center[0], P[:, 1] - center[1])
+    P = P[d < radius]
+    if robot_pose is not None and len(P):
+        c, s = math.cos(robot_pose[2]), math.sin(robot_pose[2])
+        dx, dy = P[:, 0] - robot_pose[0], P[:, 1] - robot_pose[1]
+        u, v = c * dx + s * dy, -s * dx + c * dy
+        P = P[~((u > exclude[0]) & (u < exclude[1]) & (np.abs(v) < exclude[2]))]
+    if len(P) < 30:
+        return []
+    # Кластеризуем только верх тела (z > 1.0): столы (с коробкой/ноутбуком) туда не
+    # достают, и человек рядом со столом не "склеивается" с ним. Потом проверяем ноги.
+    U = P[P[:, 2] > 1.0]
+    if len(U) < 10:
+        return []
+    res = 0.05
+    x0, y0 = U[:, 0].min(), U[:, 1].min()
+    ix = ((U[:, 0] - x0) / res).astype(int)
+    iy = ((U[:, 1] - y0) / res).astype(int)
+    occ = np.zeros((ix.max() + 1, iy.max() + 1), bool)
+    occ[ix, iy] = True
+    lab, n = ndimage.label(ndimage.binary_dilation(occ, iterations=1))
+    pl = lab[ix, iy]
+    low_pts = P[P[:, 2] < 0.6, :2]
+    out = []
+    for k in range(1, n + 1):
+        Q = U[pl == k]
+        if len(Q) < 10:
+            continue
+        top = float(Q[:, 2].max())
+        r = min_area_rect(Q[:, :2])
+        ext, thin = max(r.w, r.h), min(r.w, r.h)
+        legs = int((np.hypot(low_pts[:, 0] - r.cx, low_pts[:, 1] - r.cy) < 0.4).sum()) if len(low_pts) else 0
+        ok = (C.PERSON_MIN_TOP < top < 2.15 and 0.15 < ext < 0.8 and thin > 0.06 and legs >= 5)
+        if debug:
+            print(f"  объект ({r.cx:+.2f},{r.cy:+.2f}) верх {top:.2f} {r.w:.2f}x{r.h:.2f} "
+                  f"точек ног {legs} -> {'ЧЕЛОВЕК' if ok else 'нет'}")
+        if ok:
+            out.append(Person(np.array([r.cx, r.cy]), top, ext, len(Q)))
+    out.sort(key=lambda p: np.hypot(p.xy[0] - center[0], p.xy[1] - center[1]))
+    return out
