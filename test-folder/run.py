@@ -4,6 +4,7 @@
     python run.py --iface 192.168.123.222 --dry-run       # робот подключён, не двигается: видит ли коробку
     python run.py --iface 192.168.123.222 --arms-test     # робот стоит, руки по шагам (коробку держит человек)
     python run.py --iface 192.168.123.222                 # миссия: найти, взять, вернуться, отдать
+    python run.py --sim [--scenario N | --seed N] [--speed X]   # то же в симуляции MuJoCo (см. sim.py)
 
 Миссия полностью автономна: старт через --start-delay секунд после запуска, коробка отдаётся,
 когда человек потянет её на себя. Один запуск — один заезд. Перед запуском: робот на
@@ -165,9 +166,20 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="робот подключён, но не двигается")
     ap.add_argument("--arms-test", action="store_true", help="руки по шагам, без ходьбы")
     ap.add_argument("--no-view", action="store_true", help="без окна с камерой")
+    ap.add_argument("--sim", action="store_true", help="симуляция MuJoCo вместо робота и камеры")
+    ap.add_argument("--scenario", type=int, default=0, help="--sim: расстановка из g1_mission (0..)")
+    ap.add_argument("--seed", type=int, default=None, help="--sim: случайная расстановка с этим номером")
+    ap.add_argument("--speed", type=float, default=1.0, help="--sim: скорость (1 — реальное время, 0 — макс.)")
     a = ap.parse_args()
     C.CAM_URL = a.cam_url
     log = Logger()
+
+    if a.sim:
+        import sim
+        if a.start_delay == C.START_DELAY:
+            a.start_delay = 2.0                         # в симуляции ждать незачем
+        sim.run(a, log, calibrate, describe)
+        return
 
     if a.cam_test:
         cam_test(a, log)
